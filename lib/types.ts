@@ -19,6 +19,8 @@ export type OutreachChannel = 'email' | 'sms' | 'multi' | 'linkedin';
 
 export type DemoProvider = 'v0' | 'agentic' | 'hybrid';
 
+export type HotLeadRating = 'hot' | 'warm' | 'cold';
+
 export interface CampaignInput {
   audience: string;
   locations: string;
@@ -44,7 +46,7 @@ export interface DigitalSignal {
 export interface OutreachEvent {
   id: string;
   lead_id: string;
-  event_type: 'sent' | 'opened' | 'clicked' | 'replied';
+  event_type: 'sent' | 'opened' | 'clicked' | 'replied' | 'bounced' | 'converted' | 'unsubscribed';
   channel?: string;
   created_at: string;
   event_data?: Record<string, unknown>;
@@ -88,6 +90,9 @@ export interface Lead {
   clicks: number;
   replies: number;
   suppressed?: boolean;
+  hot_rating?: HotLeadRating;
+  model_score?: number;
+  model_reasons?: string[];
   created_at: string;
 }
 
@@ -209,4 +214,68 @@ export interface AppSettings {
   twilioPhoneNumber?: string;
   brandName?: string;
   customInstructions?: string;
+}
+
+export type LeadModelSegmentKind = 'niche' | 'source' | 'city' | 'matched_keyword' | 'weakness';
+
+export interface LeadModelInsight {
+  key: string;
+  label: string;
+  kind?: LeadModelSegmentKind;
+  total: number;
+  wins: number;
+  winRate: number;
+  rawWinRate?: number;
+  lift?: number;
+}
+
+export interface LeadModelSegmentStats {
+  niche: Record<string, LeadModelInsight>;
+  source: Record<string, LeadModelInsight>;
+  city: Record<string, LeadModelInsight>;
+  matched_keyword: Record<string, LeadModelInsight>;
+  weakness: Record<string, LeadModelInsight>;
+}
+
+export interface LeadModelFeatureWeight {
+  feature: string;
+  label: string;
+  weight: number;
+}
+
+export interface LearnedSearchGuidance {
+  summary: string;
+  boostNiches: string[];
+  boostKeywords: string[];
+  boostCities: string[];
+  boostSources: string[];
+}
+
+export interface LeadModelState {
+  version: number;
+  bias: number;
+  weights: Record<string, number>;
+  segmentStats: LeadModelSegmentStats;
+  baselineWinRate: number;
+  sampleCount: number;
+  positiveCount: number;
+  accuracy: number;
+  updatedAt: string;
+}
+
+export interface LeadModelSummary {
+  sampleCount: number;
+  positiveCount: number;
+  accuracy: number;
+  baselineWinRate: number;
+  isTrained: boolean;
+  updatedAt: string;
+  topPositiveDrivers: LeadModelFeatureWeight[];
+  topNegativeDrivers: LeadModelFeatureWeight[];
+  topNiches: LeadModelInsight[];
+  topSources: LeadModelInsight[];
+  topCities: LeadModelInsight[];
+  topKeywords: LeadModelInsight[];
+  topWeaknesses: LeadModelInsight[];
+  searchGuidance: LearnedSearchGuidance;
 }

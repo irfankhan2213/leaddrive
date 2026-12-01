@@ -130,7 +130,7 @@ export async function GET(req: Request) {
 
 function isAuthorized(req: Request): boolean {
   const token = process.env.HEALTH_CHECK_TOKEN;
-  if (!token) return true; // No token configured → behave like before.
+  if (!token) return false;
   const provided = req.headers.get('x-health-token') || '';
   const expected = Buffer.from(token);
   const actual = Buffer.from(provided);

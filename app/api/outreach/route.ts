@@ -1,11 +1,11 @@
 import { NextResponse } from 'next/server';
 import { requireUser } from '@/lib/api-auth';
 import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
-import { buildOutreach } from '@/lib/pipeline';
+import { buildOutreach, refreshCampaignCounters } from '@/lib/pipeline';
 import { buildSmsOutreach, sendTwilioSms } from '@/lib/sms';
 import { sendResendEmail } from '@/lib/email';
 import { getUserSettings } from '@/lib/settings';
-import { logError } from '@/lib/http';
+import { getBaseUrl, logError } from '@/lib/http';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Lead, OutreachChannel } from '@/lib/types';
 
@@ -56,7 +56,7 @@ export async function POST(req: Request) {
   const settings = await getUserSettings(auth.user.id);
 
   const baseUrl = getBaseUrl(req);
-  const demoUrl = lead.demo_url && /^https?:\/\//.test(lead.demo_url) ? lead.demo_url : `${baseUrl}/demo/${lead.id}`;
+  const demoUrl = lead.demo_url && /^https?:\/\//i.test(lead.demo_url) ? lead.demo_url : `${baseUrl}/demo/${lead.id}`;
 
   const emailSubject =
     body.subject?.slice(0, 200) ||
@@ -91,7 +91,8 @@ export async function POST(req: Request) {
       subject: emailSubject,
       bodyText: emailBody,
       lead: { ...lead, demo_url: demoUrl },
-      settings
+      settings,
+      baseUrl
     });
     results.email = { sent: emailResult.success, messageId: emailResult.messageId, error: emailResult.error };
     if (emailResult.success) results.overallSuccess = true;
@@ -123,6 +124,10 @@ export async function POST(req: Request) {
         status: 'outreach_sent'
       })
       .eq('id', lead.id);
+
+    if (lead.campaign_id) {
+      await refreshCampaignCounters(auth.supabase, lead.campaign_id);
+    }
 
     if (results.email?.sent) {
       await recordEvent(auth.supabase, lead.id, 'sent', { channel: 'email', provider_id: results.email.messageId, to: lead.email });
@@ -178,11 +183,4 @@ async function streamSentEvent(enabled: boolean, event: Record<string, unknown>)
       );
     })
     .catch((err) => logError('bigquery:import-sent', err));
-}
-
-function getBaseUrl(req: Request) {
-  const requestOrigin = new URL(req.url).origin;
-  const configured = process.env.APP_BASE_URL;
-  if (!configured || configured.includes('localhost')) return requestOrigin;
-  return configured;
 }

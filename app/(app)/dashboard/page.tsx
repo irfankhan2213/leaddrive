@@ -4,10 +4,13 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
+  Flame,
+  FolderKanban,
   Instagram,
   Kanban,
   Loader2,
@@ -22,7 +25,9 @@ import {
   Send,
   ShieldAlert,
   Smartphone,
+  Snowflake,
   Sparkles,
+  Sun,
   Tablet,
   Target,
   Trash2,
@@ -32,7 +37,7 @@ import {
   Zap
 } from 'lucide-react';
 import { sampleCampaign, sampleLeads } from '@/lib/mock-data';
-import type { AppSettings, Campaign, CampaignInput, Lead, OutreachChannel } from '@/lib/types';
+import type { AppSettings, Campaign, CampaignInput, HotLeadRating, Lead, OutreachChannel } from '@/lib/types';
 import type { PublicSettings } from '@/lib/settings';
 import { defaultSettings } from '@/lib/settings';
 
@@ -46,6 +51,7 @@ import { CampaignComposer } from '@/components/campaign-composer';
 import { CampaignLivePanel } from '@/components/campaign-live-panel';
 import { SettingsView } from '@/components/settings-view';
 import { HelpView } from '@/components/help-view';
+import { LeadIntelligencePanel } from '@/components/lead-intelligence-panel';
 
 function formatProviderLabel(provider?: string) {
   return 'v0';
@@ -66,16 +72,31 @@ export default function Home() {
   const [liveRequest, setLiveRequest] = useState('');
   const [liveLimit, setLiveLimit] = useState(25);
   const [allCampaigns, setAllCampaigns] = useState<Campaign[]>([]);
+  const [allLeads, setAllLeads] = useState<Lead[]>([]);
   const [loading, setLoading] = useState(false);
   const [demoGeneratingId, setDemoGeneratingId] = useState<string | null>(null);
   const [batchDemoLoading, setBatchDemoLoading] = useState(false);
   const [batchOutreachLoading, setBatchOutreachLoading] = useState(false);
+  const [ratingLeadId, setRatingLeadId] = useState<string | null>(null);
+  const [modelRefreshTrigger, setModelRefreshTrigger] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set());
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
   const [outreachChannel, setOutreachChannel] = useState<OutreachChannel>('email');
   const [outreachNotice, setOutreachNotice] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+
+  function updateCurrentLeads(updater: (prev: Lead[]) => Lead[]) {
+    setLeads((prev) => {
+      const next = updater(prev);
+      setAllLeads((prevAll) => {
+        const currentIds = new Set(prev.map((l) => l.id));
+        const otherLeads = prevAll.filter((l) => !currentIds.has(l.id));
+        return [...next, ...otherLeads];
+      });
+      return next;
+    });
+  }
 
   useEffect(() => {
     // Settings (incl. which provider credentials are configured) live
@@ -98,12 +119,15 @@ export default function Home() {
         const res = await fetch('/api/campaigns');
         const data = (await res.json()) as { campaigns?: Campaign[]; leads?: Lead[] };
         if (data.campaigns && data.campaigns.length > 0) {
-          setCampaign(data.campaigns[0]);
-          if (data.leads && data.leads.length > 0) {
-            setLeads(data.leads);
-            setSelectedId(data.leads[0]?.id);
-            setSelectedDemoLeadId(data.leads[0]?.id);
-          }
+          setAllCampaigns(data.campaigns);
+          const fetchedLeads = data.leads || [];
+          setAllLeads(fetchedLeads);
+          const firstCampaign = data.campaigns[0];
+          const firstLeads = fetchedLeads.filter((l) => l.campaign_id === firstCampaign.id);
+          setCampaign(firstCampaign);
+          setLeads(firstLeads);
+          setSelectedId(firstLeads[0]?.id);
+          setSelectedDemoLeadId(firstLeads[0]?.id);
         }
       } catch {
         // Keep the dashboard empty until real campaign data exists.
@@ -111,6 +135,17 @@ export default function Home() {
     }
     loadInitialData();
   }, []);
+
+  function handleSelectCampaign(campaignId: string) {
+    const target = allCampaigns.find((c) => c.id === campaignId);
+    if (!target) return;
+    const nextLeads = allLeads.filter((l) => l.campaign_id === target.id);
+    setCampaign(target);
+    setLeads(nextLeads);
+    setSelectedLeadIds(new Set());
+    setSelectedId(nextLeads[0]?.id);
+    setSelectedDemoLeadId(nextLeads[0]?.id);
+  }
 
   async function handleSaveSettings(updated: Partial<AppSettings>) {
     try {
@@ -191,13 +226,21 @@ export default function Home() {
   function handleCampaignDone(newCampaign: Campaign, newLeads: Lead[]) {
     setCampaign(newCampaign);
     setLeads(newLeads);
+    setSelectedLeadIds(new Set());
     setSelectedId(newLeads[0]?.id);
     setSelectedDemoLeadId(newLeads[0]?.id);
+    setAllCampaigns((prev) => [newCampaign, ...prev.filter((c) => c.id !== newCampaign.id)]);
+    setAllLeads((prev) => {
+      const newIds = new Set(newLeads.map((l) => l.id));
+      return [...newLeads, ...prev.filter((l) => !newIds.has(l.id))];
+    });
+    setModelRefreshTrigger((n) => n + 1);
     // Refresh the campaigns list in the background
     fetch('/api/campaigns')
       .then((res) => res.json())
       .then((data: { campaigns?: Campaign[]; leads?: Lead[] }) => {
         if (data.campaigns?.length) setAllCampaigns(data.campaigns);
+        if (data.leads) setAllLeads(data.leads);
       })
       .catch(() => {});
     const generatedCount = newLeads.filter((l) => Boolean(l.demo_url && l.demo_url.startsWith('http'))).length;
@@ -211,12 +254,14 @@ export default function Home() {
   async function handleGenerateDemo(targetLead: Lead) {
     setDemoGeneratingId(targetLead.id);
     setNotice(null);
+    const demoQuality = settings.defaultDemoQuality || 'low';
     try {
       const res = await fetch('/api/demos', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          lead: { id: targetLead.id }
+          lead: { id: targetLead.id },
+          quality: demoQuality
         })
       });
       const data = (await res.json()) as {
@@ -229,18 +274,19 @@ export default function Home() {
       if (data.error && data.status === 'failed') throw new Error(data.error);
 
       if (data.demoUrl) {
-        const updatedLeads = leads.map((l) =>
-          l.id === targetLead.id
-            ? {
-                ...l,
-                status: 'demo_ready' as const,
-                demo_url: data.demoUrl,
-                demo_quality: 'low' as const,
-                demo_provider: (data.provider as Lead['demo_provider']) || 'v0'
-              }
-            : l
+        updateCurrentLeads((prev) =>
+          prev.map((l) =>
+            l.id === targetLead.id
+              ? {
+                  ...l,
+                  status: 'demo_ready' as const,
+                  demo_url: data.demoUrl,
+                  demo_quality: demoQuality,
+                  demo_provider: (data.provider as Lead['demo_provider']) || 'v0'
+                }
+              : l
+          )
         );
-        setLeads(updatedLeads);
         setNotice({
           type: 'success',
           text: `${formatProviderLabel(data.provider)} demo generated for ${targetLead.company_name}!`
@@ -256,57 +302,159 @@ export default function Home() {
     }
   }
 
-  // Auto-Generate All Pending Demos
+  // Auto-Generate All Pending Demos (capped by settings, batched in chunks up to 25)
   async function handleAutoGenerateAllDemos() {
-    const pendingLeads = leads.filter((l) => !l.demo_url || !l.demo_url.startsWith('http'));
-    if (pendingLeads.length === 0) {
+    const maxAutoDemos = Math.max(0, settings.maxAutoDemosPerCampaign ?? 3);
+    const minDemoScore = settings.minDemoScore ?? 75;
+    const demoQuality = settings.defaultDemoQuality || 'low';
+
+    if (maxAutoDemos === 0) {
+      setNotice({
+        type: 'info',
+        text: 'Auto-demo generation is disabled (Max Auto Demos per Campaign is 0 in Settings).'
+      });
+      return;
+    }
+
+    const allPending = leads.filter((l) => !l.demo_url || !l.demo_url.startsWith('http'));
+    if (allPending.length === 0) {
       setNotice({ type: 'info', text: 'All leads already have demos generated!' });
+      return;
+    }
+
+    const eligibleLeads = allPending
+      .filter((l) => l.status !== 'skipped' && (l.fit_score ?? 0) >= minDemoScore)
+      .sort((a, b) => (b.fit_score ?? 0) - (a.fit_score ?? 0))
+      .slice(0, maxAutoDemos);
+
+    if (eligibleLeads.length === 0) {
+      setNotice({
+        type: 'info',
+        text: `No pending leads meet the minimum demo score of ${minDemoScore}.`
+      });
       return;
     }
 
     setBatchDemoLoading(true);
     setNotice({
       type: 'info',
-      text: `Auto-generating ${formatProviderLabel('v0')} demos for ${pendingLeads.length} leads in background...`
+      text: `Generating ${formatProviderLabel('v0')} demos (${demoQuality} quality) for ${eligibleLeads.length} top lead${eligibleLeads.length === 1 ? '' : 's'} (min score ${minDemoScore}, cap ${maxAutoDemos})...`
     });
 
     let successCount = 0;
-    const currentLeads = [...leads];
+    let failedCount = 0;
+    let lastError = '';
 
-    for (const lead of pendingLeads) {
+    const CHUNK_SIZE = 25;
+    for (let i = 0; i < eligibleLeads.length; i += CHUNK_SIZE) {
+      const chunk = eligibleLeads.slice(i, i + CHUNK_SIZE);
       try {
         const res = await fetch('/api/demos', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            lead: { id: lead.id }
+            leadIds: chunk.map((l) => l.id),
+            quality: demoQuality
           })
         });
-        const data = (await res.json()) as { demoUrl?: string; status?: string; provider?: string };
-        if (data.demoUrl) {
-          successCount += 1;
-          const idx = currentLeads.findIndex((l) => l.id === lead.id);
-          if (idx !== -1) {
-            currentLeads[idx] = {
-              ...currentLeads[idx],
-              status: 'demo_ready',
-              demo_url: data.demoUrl,
-              demo_provider: (data.provider as Lead['demo_provider']) || 'v0',
-              demo_quality: 'low'
-            };
-            setLeads([...currentLeads]);
+        const data = (await res.json()) as {
+          results?: Array<{ leadId: string; demoUrl?: string; error?: string; status: 'ready' | 'failed' }>;
+          error?: string;
+        };
+
+        if (!res.ok || data.error) {
+          failedCount += chunk.length;
+          lastError = data.error || `HTTP ${res.status}`;
+          continue;
+        }
+
+        const readyMap = new Map<string, string>();
+        const failedIds = new Set<string>();
+        for (const r of data.results || []) {
+          if (r.status === 'ready' && r.demoUrl && /^https?:\/\//i.test(r.demoUrl)) {
+            readyMap.set(r.leadId, r.demoUrl);
+          } else {
+            failedIds.add(r.leadId);
+            if (r.error) lastError = r.error;
           }
         }
-      } catch {
-        // Continue loop for remaining leads
+
+        successCount += readyMap.size;
+        failedCount += failedIds.size;
+
+        if (readyMap.size > 0 || failedIds.size > 0) {
+          updateCurrentLeads((prev) =>
+            prev.map((l) => {
+              const demoUrl = readyMap.get(l.id);
+              if (demoUrl) {
+                return {
+                  ...l,
+                  status: 'demo_ready' as const,
+                  demo_url: demoUrl,
+                  demo_provider: 'v0' as const,
+                  demo_quality: demoQuality
+                };
+              }
+              if (failedIds.has(l.id)) {
+                return { ...l, status: 'demo_failed' as const };
+              }
+              return l;
+            })
+          );
+        }
+      } catch (err) {
+        failedCount += chunk.length;
+        lastError = err instanceof Error ? err.message : 'Batch demo request failed.';
       }
     }
 
     setBatchDemoLoading(false);
-    setNotice({
-      type: 'success',
-      text: `Completed demo generation. ${successCount} new demo${successCount === 1 ? '' : 's'} built successfully.`
-    });
+    if (successCount > 0) {
+      setNotice({
+        type: 'success',
+        text: `Completed demo generation: ${successCount} new demo${successCount === 1 ? '' : 's'} built${failedCount > 0 ? ` (${failedCount} failed)` : ''}.`
+      });
+    } else {
+      setNotice({
+        type: 'error',
+        text: lastError || 'Demo generation failed for all eligible leads.'
+      });
+    }
+  }
+
+  // Rate Lead (Hot / Warm / Cold) & Retrain Self-Learning Model
+  async function handleRateLead(targetLead: Lead, hotRating: HotLeadRating) {
+    setRatingLeadId(targetLead.id);
+    try {
+      const res = await fetch(`/api/leads/${targetLead.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hot_rating: hotRating })
+      });
+      const data = (await res.json()) as { lead?: Lead; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to save lead rating.');
+
+      const persistedRating = data.lead?.hot_rating ?? hotRating;
+      updateCurrentLeads((prev) =>
+        prev.map((l) =>
+          l.id === targetLead.id
+            ? { ...l, ...(data.lead || {}), hot_rating: persistedRating }
+            : l
+        )
+      );
+      setModelRefreshTrigger((n) => n + 1);
+      setNotice({
+        type: 'success',
+        text: `Rated ${targetLead.company_name} as ${hotRating.toUpperCase()} — self-learning model updated.`
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to rate lead.'
+      });
+    } finally {
+      setRatingLeadId(null);
+    }
   }
 
   // Single Lead Outreach Dispatch (Email / SMS)
@@ -331,7 +479,7 @@ export default function Home() {
       if (data.error) throw new Error(data.error);
 
       if (data.overallSuccess) {
-        setLeads((prev) =>
+        updateCurrentLeads((prev) =>
           prev.map((l) => (l.id === targetLead.id ? { ...l, status: 'outreach_sent' as const } : l))
         );
         setNotice({
@@ -387,7 +535,7 @@ export default function Home() {
       const sentIds = new Set(
         data.results.filter((r) => r.emailSent || r.smsSent).map((r) => r.leadId)
       );
-      setLeads((prev) =>
+      updateCurrentLeads((prev) =>
         prev.map((l) => (sentIds.has(l.id) ? { ...l, status: 'outreach_sent' as const } : l))
       );
 
@@ -406,7 +554,7 @@ export default function Home() {
   async function handleDeleteLead(leadId: string, companyName?: string) {
     if (!window.confirm(`Delete "${companyName || 'this lead'}"? This will remove the lead, demo, and history.`)) return;
 
-    setLeads((prev) => prev.filter((l) => l.id !== leadId));
+    updateCurrentLeads((prev) => prev.filter((l) => l.id !== leadId));
     setSelectedLeadIds((prev) => {
       const next = new Set(prev);
       next.delete(leadId);
@@ -435,7 +583,7 @@ export default function Home() {
     if (idsToDelete.length === 0) return;
     if (!window.confirm(`Delete ${idsToDelete.length} selected lead(s)?`)) return;
 
-    setLeads((prev) => prev.filter((l) => !selectedLeadIds.has(l.id)));
+    updateCurrentLeads((prev) => prev.filter((l) => !selectedLeadIds.has(l.id)));
     setSelectedLeadIds(new Set());
 
     try {
@@ -460,7 +608,7 @@ export default function Home() {
     if (!window.confirm(`Remove all ${skippedLeads.length} skipped / uncontactable leads?`)) return;
 
     const ids = skippedLeads.map((l) => l.id);
-    setLeads((prev) => prev.filter((l) => !ids.includes(l.id)));
+    updateCurrentLeads((prev) => prev.filter((l) => !ids.includes(l.id)));
     setSelectedLeadIds((prev) => {
       const next = new Set(prev);
       ids.forEach((id) => next.delete(id));
@@ -584,6 +732,50 @@ export default function Home() {
         {/* 1. COMMAND CENTER (DASHBOARD) TAB */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
+            {/* Campaign Selector Bar */}
+            <div className="panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 border border-blue-100 flex items-center justify-center flex-shrink-0">
+                  <FolderKanban className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-gray-400">
+                    Active Campaign
+                  </div>
+                  <div className="text-sm font-extrabold text-gray-900 truncate">{campaign.name}</div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2.5">
+                <label htmlFor="campaign-selector" className="text-xs font-bold text-gray-500 whitespace-nowrap">
+                  Switch Campaign:
+                </label>
+                {allCampaigns.length > 0 ? (
+                  <select
+                    id="campaign-selector"
+                    value={campaign.id}
+                    onChange={(e) => handleSelectCampaign(e.target.value)}
+                    className="field text-xs font-semibold py-2 min-w-[220px] max-w-[340px]"
+                  >
+                    {allCampaigns.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.total_prospects} leads)
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <select
+                    id="campaign-selector"
+                    value={campaign.id}
+                    disabled
+                    className="field text-xs font-semibold py-2 min-w-[220px] opacity-70"
+                  >
+                    <option value={campaign.id}>{campaign.name} (Sample)</option>
+                  </select>
+                )}
+              </div>
+            </div>
+
             {/* KPI Cards Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <MetricCard
@@ -665,6 +857,9 @@ export default function Home() {
                 <ActivityFeed leads={leads} />
               </div>
             </div>
+
+            {/* Self-Learning Lead Intelligence Panel */}
+            <LeadIntelligencePanel refreshTrigger={modelRefreshTrigger} />
 
             {/* Bottom Section: Lead Source Performance Table */}
             <div>
@@ -761,7 +956,20 @@ export default function Home() {
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 flex-shrink-0">
+                        <div className="flex items-center gap-1.5 flex-shrink-0 flex-wrap justify-end">
+                          {lead.hot_rating && (
+                            <span
+                              className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase ${
+                                lead.hot_rating === 'hot'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : lead.hot_rating === 'warm'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-sky-100 text-sky-800'
+                              }`}
+                            >
+                              {lead.hot_rating}
+                            </span>
+                          )}
                           {hasV0 && (
                             <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800">
                               v0 Live
@@ -770,6 +978,11 @@ export default function Home() {
                           <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800">
                             Score: {lead.fit_score}/100
                           </span>
+                          {typeof lead.model_score === 'number' && (
+                            <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800">
+                              ML: {lead.model_score}
+                            </span>
+                          )}
                           <button
                             onClick={(e) => {
                               e.stopPropagation();
@@ -834,10 +1047,95 @@ export default function Home() {
                     </div>
                     <div className="text-right flex-shrink-0">
                       <span className="text-xs font-bold text-gray-400 block mb-1">Lead Status</span>
-                      <span className="inline-block whitespace-nowrap text-[11px] font-extrabold text-blue-700 uppercase bg-blue-50 px-3 py-1 rounded-full border border-blue-200 shadow-sm">
-                        {selectedLead.status.replace(/_/g, ' ')}
-                      </span>
+                      <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                        {typeof selectedLead.model_score === 'number' && (
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap text-[11px] font-extrabold text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-full border border-indigo-200 shadow-sm">
+                            <Brain className="w-3 h-3" />
+                            <span>ML Score: {selectedLead.model_score}/100</span>
+                          </span>
+                        )}
+                        <span className="inline-block whitespace-nowrap text-[11px] font-extrabold text-blue-700 uppercase bg-blue-50 px-3 py-1 rounded-full border border-blue-200 shadow-sm">
+                          {selectedLead.status.replace(/_/g, ' ')}
+                        </span>
+                      </div>
                     </div>
+                  </div>
+
+                  {/* 1-Click Hot / Warm / Cold Lead Rating + Model Reasons */}
+                  <div className="p-4 rounded-2xl bg-indigo-50/40 border border-indigo-100 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-extrabold text-gray-900 flex items-center gap-1.5">
+                          <Flame className="w-3.5 h-3.5 text-rose-500" />
+                          <span>Lead Quality Rating</span>
+                        </div>
+                        <p className="text-[11px] text-gray-500">
+                          1-click feedback trains the self-learning hot-lead model
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleRateLead(selectedLead, 'hot')}
+                          disabled={ratingLeadId === selectedLead.id}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border transition-all disabled:opacity-50 ${
+                            selectedLead.hot_rating === 'hot'
+                              ? 'bg-rose-600 text-white border-rose-600 shadow-sm'
+                              : 'bg-white text-rose-700 border-rose-200 hover:bg-rose-50'
+                          }`}
+                        >
+                          <Flame className="w-3.5 h-3.5" />
+                          <span>Hot</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleRateLead(selectedLead, 'warm')}
+                          disabled={ratingLeadId === selectedLead.id}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border transition-all disabled:opacity-50 ${
+                            selectedLead.hot_rating === 'warm'
+                              ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                              : 'bg-white text-amber-700 border-amber-200 hover:bg-amber-50'
+                          }`}
+                        >
+                          <Sun className="w-3.5 h-3.5" />
+                          <span>Warm</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleRateLead(selectedLead, 'cold')}
+                          disabled={ratingLeadId === selectedLead.id}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border transition-all disabled:opacity-50 ${
+                            selectedLead.hot_rating === 'cold'
+                              ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                              : 'bg-white text-sky-700 border-sky-200 hover:bg-sky-50'
+                          }`}
+                        >
+                          <Snowflake className="w-3.5 h-3.5" />
+                          <span>Cold</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {selectedLead.model_reasons && selectedLead.model_reasons.length > 0 && (
+                      <div className="pt-2 border-t border-indigo-100/80 space-y-1.5">
+                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-600">
+                          Model Prediction Signals
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {selectedLead.model_reasons.map((reason, idx) => (
+                            <span
+                              key={`${selectedLead.id}-reason-${idx}`}
+                              className="inline-flex items-center gap-1 rounded-full bg-white border border-indigo-200 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-900"
+                            >
+                              {reason}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   {/* Contact Info Card */}

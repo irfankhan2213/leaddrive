@@ -3,7 +3,8 @@ import { checkRateLimit } from '@/lib/rate-limit';
 import { getUserSettings } from '@/lib/settings';
 import { normalizeParsed, parseCampaignRequest } from '@/lib/campaign-request';
 import { runCampaign, type CampaignEvent } from '@/lib/campaign-runner';
-import { logError } from '@/lib/http';
+import { getBaseUrl, logError } from '@/lib/http';
+import { buildLearnedSearchGuidance, createEmptyLeadModel, loadUserLeadModel } from '@/lib/lead-model';
 
 export const maxDuration = 300;
 
@@ -60,9 +61,11 @@ export async function POST(req: Request) {
 
       try {
         const settings = await getUserSettings(userId);
+        const leadModel = await loadUserLeadModel(userId, supabase).catch(() => createEmptyLeadModel());
+        const learnedGuidance = buildLearnedSearchGuidance(leadModel);
 
         send({ type: 'status', phase: 'keywords', message: 'Analyzing your request…' });
-        const parsed = await parseCampaignRequest(request, settings, limitOverride);
+        const parsed = await parseCampaignRequest(request, settings, limitOverride, learnedGuidance.summary);
         const input = normalizeParsed(parsed);
 
         send({
@@ -110,11 +113,4 @@ export async function POST(req: Request) {
       'X-Accel-Buffering': 'no'
     }
   });
-}
-
-function getBaseUrl(req: Request) {
-  const requestOrigin = new URL(req.url).origin;
-  const configured = process.env.APP_BASE_URL;
-  if (!configured || configured.includes('localhost')) return requestOrigin;
-  return configured;
 }

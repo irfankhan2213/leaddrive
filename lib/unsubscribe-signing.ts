@@ -11,5 +11,10 @@ export function signLeadId(leadId: string): string {
 
 function getSecret(): string {
   // Dedicated secret first; the service-role key is a server-only fallback.
-  return process.env.UNSUBSCRIBE_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || 'leaddrive-dev-secret';
+  const secret = process.env.UNSUBSCRIBE_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (secret) return secret;
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('UNSUBSCRIBE_SECRET or SUPABASE_SERVICE_ROLE_KEY must be configured in production.');
+  }
+  return 'leaddrive-dev-secret';
 }

@@ -216,3 +216,33 @@ create unique index if not exists outreach_events_daily_dedupe_idx
 -- Unsubscribe token secret (generate with: openssl rand -hex 32)
 -- Required in production: UNSUBSCRIBE_SECRET
 
+-- Self-training lead model columns & table
+alter table public.leads add column if not exists hot_rating text check (hot_rating is null or hot_rating in ('hot', 'warm', 'cold'));
+alter table public.leads add column if not exists model_score integer;
+alter table public.leads add column if not exists model_reasons jsonb not null default '[]'::jsonb;
+
+create table if not exists public.lead_models (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  weights jsonb not null default '{}'::jsonb,
+  segment_stats jsonb not null default '{}'::jsonb,
+  sample_count integer not null default 0,
+  accuracy numeric not null default 0,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.lead_models enable row level security;
+
+drop policy if exists "service role can manage lead models" on public.lead_models;
+create policy "service role can manage lead models"
+on public.lead_models
+for all
+using (auth.role() = 'service_role')
+with check (auth.role() = 'service_role');
+
+drop policy if exists "users can manage own lead models" on public.lead_models;
+create policy "users can manage own lead models"
+on public.lead_models
+for all
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
+

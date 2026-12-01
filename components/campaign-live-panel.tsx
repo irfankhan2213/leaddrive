@@ -47,9 +47,16 @@ interface LogLine {
   tone: 'info' | 'success' | 'warn' | 'error';
 }
 
+function createInitialPhaseStates(): Record<PhaseId, 'pending' | 'active' | 'done'> {
+  return Object.fromEntries(PHASES.map((p) => [p.id, 'pending'])) as Record<
+    PhaseId,
+    'pending' | 'active' | 'done'
+  >;
+}
+
 export function CampaignLivePanel({ isOpen, request, limit, onDone, onClose }: CampaignLivePanelProps) {
-  const [phaseStates, setPhaseStates] = useState<Record<PhaseId, 'pending' | 'active' | 'done'>>(() =>
-    Object.fromEntries(PHASES.map((p) => [p.id, 'pending'])) as Record<PhaseId, 'pending' | 'active' | 'done'>
+  const [phaseStates, setPhaseStates] = useState<Record<PhaseId, 'pending' | 'active' | 'done'>>(
+    createInitialPhaseStates
   );
   const [log, setLog] = useState<LogLine[]>([]);
   const [counters, setCounters] = useState({ found: 0, audited: 0, qualified: 0, demos: 0, demoFailures: 0 });
@@ -58,6 +65,17 @@ export function CampaignLivePanel({ isOpen, request, limit, onDone, onClose }: C
   const [plan, setPlan] = useState('');
   const logRef = useRef<HTMLDivElement>(null);
   const logId = useRef(0);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    setPhaseStates(createInitialPhaseStates());
+    setLog([]);
+    setCounters({ found: 0, audited: 0, qualified: 0, demos: 0, demoFailures: 0 });
+    setStatus('running');
+    setErrorMessage('');
+    setPlan('');
+    logId.current = 0;
+  }, [isOpen]);
 
   function addLine(text: string, tone: LogLine['tone'] = 'info') {
     logId.current += 1;
@@ -256,6 +274,14 @@ export function CampaignLivePanel({ isOpen, request, limit, onDone, onClose }: C
             </button>
           )}
         </div>
+
+        {/* error banner */}
+        {status === 'error' && errorMessage && (
+          <div className="mx-6 mt-4 flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5">
+            <AlertCircle className="h-3.5 w-3.5 flex-shrink-0 text-rose-600" />
+            <span className="text-[11px] font-semibold text-rose-800">{errorMessage}</span>
+          </div>
+        )}
 
         {/* plan banner */}
         {plan && (

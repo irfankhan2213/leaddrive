@@ -11,6 +11,13 @@ import { applyWebsiteSnapshot, inspectWebsite } from '@/lib/website';
 import { scrapeAndEnrichInstagramLead } from '@/lib/instagram';
 import { buildSmsOutreach } from '@/lib/sms';
 import { logError, withTimeout } from '@/lib/http';
+import {
+  buildLearnedSearchGuidance,
+  createEmptyLeadModel,
+  loadUserLeadModel,
+  predictLeadQuality,
+  retrainUserLeadModel
+} from '@/lib/lead-model';
 import type { AppSettings, CampaignInput, Lead } from '@/lib/types';
 
 const AI_CALL_TIMEOUT_MS = 60_000;
@@ -52,8 +59,8 @@ export interface RunCampaignOptions {
 export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
   const { input, settings, userId, baseUrl, supabase, emit } = opts;
 
-  const aiProvider = settings.aiProvider || 'gemini';
-  const isVertexActive = aiProvider === 'vertex' || process.env.VERTEX_AI_ENABLED === 'true';
+  const aiProvider = settings.aiProvider || (process.env.VERTEX_AI_ENABLED === 'true' ? 'vertex' : 'gemini');
+  const isVertexActive = aiProvider === 'vertex';
   const aiModel = settings.aiModel;
   const aiApiKey =
     aiProvider === 'anthropic'
@@ -92,31 +99,41 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
   if (campaignError) throw new Error(campaignError.message);
 
   try {
+    // Load user's recursive lead model at campaign start (best-effort)
+    const leadModel = await loadUserLeadModel(userId, supabase).catch(() => createEmptyLeadModel());
+    const learnedGuidance = buildLearnedSearchGuidance(leadModel);
+
     // 1. Keywords
     emit({ type: 'status', phase: 'keywords', message: 'Expanding your request into search queries…' });
     let keywords: string[] = [];
+    const keywordAudience = learnedGuidance.summary
+      ? `${input.audience} (Learned guidance: ${learnedGuidance.summary})`
+      : input.audience;
     if (aiEnabled) {
       try {
         if (isVertexActive) {
           keywords = await withTimeout(
-            generateVertexCampaignKeywords(input, {
-              projectId: settings.gcpProjectId || undefined,
-              location: settings.gcpLocation || undefined,
-              model: settings.vertexModel || settings.aiModel,
-              enableGrounding: settings.vertexGrounding
-            }),
+            generateVertexCampaignKeywords(
+              { ...input, audience: keywordAudience },
+              {
+                projectId: settings.gcpProjectId || undefined,
+                location: settings.gcpLocation || undefined,
+                model: settings.vertexModel || settings.aiModel,
+                enableGrounding: settings.vertexGrounding
+              }
+            ),
             AI_CALL_TIMEOUT_MS,
             'keyword-generation'
           );
         } else if (aiProvider === 'anthropic' && aiApiKey) {
           keywords = await withTimeout(
-            generateCampaignKeywordsAnthropic(input.audience, input.locations, input.source, aiApiKey, aiModel ?? undefined),
+            generateCampaignKeywordsAnthropic(keywordAudience, input.locations, input.source, aiApiKey, aiModel ?? undefined),
             AI_CALL_TIMEOUT_MS,
             'keyword-generation'
           );
         } else if (aiApiKey) {
           keywords = await withTimeout(
-            generateCampaignKeywords(input.audience, input.locations, input.source, aiApiKey, aiModel ?? undefined),
+            generateCampaignKeywords(keywordAudience, input.locations, input.source, aiApiKey, aiModel ?? undefined),
             AI_CALL_TIMEOUT_MS,
             'keyword-generation'
           );
@@ -126,6 +143,18 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
       }
     }
     if (keywords.length === 0) keywords = generateAlgorithmicKeywords(input);
+    if (learnedGuidance.boostKeywords.length > 0) {
+      const audienceTokens = input.audience
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((t) => t.length >= 4);
+      const relevantLearned = learnedGuidance.boostKeywords.filter((kw) =>
+        audienceTokens.some((tok) => kw.toLowerCase().includes(tok))
+      );
+      if (relevantLearned.length > 0) {
+        keywords = [...new Set([...keywords, ...relevantLearned])].slice(0, 10);
+      }
+    }
     emit({ type: 'keywords', keywords });
 
     // 2. Discovery
@@ -146,6 +175,8 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
         'No real leads found for that request. Try a different audience or location — or check that SERPAPI_KEY is configured for Google Maps discovery.'
       );
     }
+    // Assign final database UUIDs before any demo_url / outreach copy generation
+    pipeline.leads = pipeline.leads.map((lead) => ({ ...lead, id: crypto.randomUUID() }));
     emit({ type: 'discovered', count: pipeline.leads.length });
 
     // 3. Website audit (concurrency-limited, per-lead events)
@@ -170,7 +201,7 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
           logError('runner:instagram', err, { lead: current.company_name });
         }
       }
-      current = refreshLeadArtifacts(current, input, baseUrl);
+      current = refreshLeadArtifacts(current, input, baseUrl, settings);
       emit({
         type: 'lead',
         name: current.company_name,
@@ -182,69 +213,87 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
       return current;
     });
 
-    // 4. AI scoring
+    // 4. AI scoring (bounded concurrency)
     emit({ type: 'status', phase: 'score', message: aiEnabled ? 'Scoring and writing outreach copy…' : 'Finalizing lead data…' });
     let scored = 0;
-    const analyzedLeads = await Promise.all(
-      inspectedLeads.map(async (lead) => {
-        if (!aiEnabled) {
-          scored += 1;
+    const analyzedLeads = await mapWithConcurrency(inspectedLeads, 4, async (lead) => {
+      if (!aiEnabled) {
+        scored += 1;
+        return lead;
+      }
+      try {
+        let ai: Partial<Lead>;
+        if (isVertexActive) {
+          ai = await withTimeout(
+            analyzeLeadWithVertex(lead, {
+              projectId: settings.gcpProjectId || undefined,
+              location: settings.gcpLocation || undefined,
+              model: settings.vertexModel || settings.aiModel,
+              enableGrounding: settings.vertexGrounding
+            }),
+            AI_CALL_TIMEOUT_MS,
+            'lead-analysis'
+          );
+        } else if (aiProvider === 'anthropic' && aiApiKey) {
+          ai = await withTimeout(analyzeLeadWithAnthropic(lead, aiApiKey, aiModel ?? undefined), AI_CALL_TIMEOUT_MS, 'lead-analysis');
+        } else if (aiApiKey) {
+          ai = await withTimeout(analyzeLeadWithGemini(lead, aiApiKey, aiModel ?? undefined), AI_CALL_TIMEOUT_MS, 'lead-analysis');
+        } else {
           return lead;
         }
-        try {
-          let ai: Partial<Lead>;
-          if (isVertexActive) {
-            ai = await withTimeout(
-              analyzeLeadWithVertex(lead, {
-                projectId: settings.gcpProjectId || undefined,
-                location: settings.gcpLocation || undefined,
-                model: settings.vertexModel || settings.aiModel,
-                enableGrounding: settings.vertexGrounding
-              }),
-              AI_CALL_TIMEOUT_MS,
-              'lead-analysis'
-            );
-          } else if (aiProvider === 'anthropic' && aiApiKey) {
-            ai = await withTimeout(analyzeLeadWithAnthropic(lead, aiApiKey, aiModel ?? undefined), AI_CALL_TIMEOUT_MS, 'lead-analysis');
-          } else if (aiApiKey) {
-            ai = await withTimeout(analyzeLeadWithGemini(lead, aiApiKey, aiModel ?? undefined), AI_CALL_TIMEOUT_MS, 'lead-analysis');
-          } else {
-            return lead;
-          }
 
-          const merged = {
-            ...lead,
-            ...ai,
-            status: typeof ai.fit_score === 'number' && ai.fit_score >= 70 ? ('qualified' as const) : lead.status,
-            outreach_body:
-              ai.outreach_body?.replace('{{demo_url}}', lead.demo_url || `${baseUrl}/demo/${lead.id}`) ||
-              buildOutreach({
-                company: lead.company_name,
-                contactName: lead.contact_name,
-                city: lead.city,
-                weakness: ai.weakness || lead.weakness,
-                demoUrl: lead.demo_url || `${baseUrl}/demo/${lead.id}`,
-                channel: input.channel,
-                niche: lead.niche
-              })
-          } satisfies Lead;
-          scored += 1;
-          if (scored % 5 === 0 || scored === inspectedLeads.length) {
-            emit({ type: 'status', phase: 'score', message: `Scored ${scored}/${inspectedLeads.length} leads…` });
-          }
-          return { ...merged, demo_prompt: buildDemoPrompt(merged) } satisfies Lead;
-        } catch (err) {
-          logError('runner:analyze', err, { lead: lead.company_name });
-          return lead;
+        const quality = lead.demo_quality || input.demoQuality || 'low';
+        const demoUrl = lead.demo_url || `${baseUrl}/demo/${lead.id}`;
+        const merged: Lead = {
+          ...lead,
+          ...ai,
+          demo_quality: quality,
+          status: typeof ai.fit_score === 'number' && ai.fit_score >= 70 ? ('qualified' as const) : lead.status,
+          outreach_body:
+            ai.outreach_body?.replace(/\{\{demo_url\}\}/g, demoUrl) ||
+            buildOutreach({
+              company: lead.company_name,
+              contactName: lead.contact_name,
+              city: lead.city,
+              weakness: ai.weakness || lead.weakness,
+              demoUrl,
+              channel: input.channel,
+              niche: lead.niche
+            })
+        };
+        scored += 1;
+        if (scored % 5 === 0 || scored === inspectedLeads.length) {
+          emit({ type: 'status', phase: 'score', message: `Scored ${scored}/${inspectedLeads.length} leads…` });
         }
-      })
-    );
+        return {
+          ...merged,
+          demo_prompt: buildDemoPrompt(merged, quality, settings),
+          outreach_sms: buildSmsOutreach(merged)
+        } satisfies Lead;
+      } catch (err) {
+        logError('runner:analyze', err, { lead: lead.company_name });
+        return lead;
+      }
+    });
 
+    const modelWeight = leadModel.sampleCount >= 10 ? 0.35 : leadModel.sampleCount >= 2 ? 0.25 : 0.15;
     const contactEnrichedLeads = analyzedLeads.map((lead) => {
-      const hasContact = Boolean(lead.email?.trim()) || Boolean(lead.phone?.trim()) || Boolean(lead.linkedin_url?.trim()) || Boolean(lead.instagram_url?.trim());
+      const prediction = predictLeadQuality(lead, leadModel);
+      const baseFit = typeof lead.fit_score === 'number' ? lead.fit_score : 50;
+      const blendedFit = Math.max(1, Math.min(100, Math.round(baseFit * (1 - modelWeight) + prediction.score * modelWeight)));
+
+      const hasContact =
+        Boolean(lead.email?.trim()) ||
+        Boolean(lead.phone?.trim()) ||
+        Boolean(lead.linkedin_url?.trim()) ||
+        Boolean(lead.instagram_url?.trim());
+
       if (!hasContact) {
         return {
           ...lead,
+          fit_score: blendedFit,
+          model_score: prediction.score,
+          model_reasons: prediction.reasons,
           status: 'skipped' as const,
           qualification_reason: 'Skipped: No contact email, phone number, or social handle found to reach prospect.',
           signals: [
@@ -253,8 +302,14 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
           ]
         } satisfies Lead;
       }
-      const fitScore = typeof lead.fit_score === 'number' ? lead.fit_score : 50;
-      return { ...lead, status: fitScore >= 70 ? ('qualified' as const) : ('scraped' as const) } satisfies Lead;
+
+      return {
+        ...lead,
+        fit_score: blendedFit,
+        model_score: prediction.score,
+        model_reasons: prediction.reasons,
+        status: blendedFit >= 70 ? ('qualified' as const) : ('scraped' as const)
+      } satisfies Lead;
     });
 
     const qualifiedCount = contactEnrichedLeads.filter((l) => l.fit_score >= 70).length;
@@ -287,7 +342,7 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
               v0_chat_id: demo.chatId,
               v0_version_id: demo.versionId
             };
-            return refreshLeadArtifacts(updated, input, baseUrl);
+            return refreshLeadArtifacts(updated, input, baseUrl, settings);
           }
           emit({ type: 'demo', company: lead.company_name, status: 'failed' });
         } catch (err) {
@@ -303,7 +358,7 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
     pipeline.leads = demoProcessedLeads;
 
     const leadsToSave = demoProcessedLeads.map((lead) => ({
-      id: crypto.randomUUID(),
+      id: lead.id,
       user_id: userId,
       campaign_id: campaign.id,
       company_name: lead.company_name,
@@ -322,6 +377,9 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
       source_url: lead.source_url,
       status: lead.status,
       fit_score: lead.fit_score,
+      hot_rating: lead.hot_rating,
+      model_score: lead.model_score,
+      model_reasons: lead.model_reasons,
       weakness: lead.weakness,
       qualification_reason: lead.qualification_reason,
       signals: lead.signals,
@@ -341,7 +399,23 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
     let { data: savedLeads, error: leadsError } = await supabase.from('leads').insert(leadsToSave).select();
     if (leadsError && isMissingExtendedLeadColumn(leadsError.message)) {
       const legacyLeadsToSave = leadsToSave.map(
-        ({ phone, address, rating, reviews_count, source_url, matched_keyword, instagram_url, demo_quality, demo_provider, outreach_sms, user_id, ...legacyLead }) => legacyLead
+        ({
+          phone,
+          address,
+          rating,
+          reviews_count,
+          source_url,
+          matched_keyword,
+          instagram_url,
+          demo_quality,
+          demo_provider,
+          outreach_sms,
+          user_id,
+          hot_rating,
+          model_score,
+          model_reasons,
+          ...legacyLead
+        }) => legacyLead
       );
       const legacyResult = await supabase.from('leads').insert(legacyLeadsToSave).select();
       savedLeads = legacyResult.data;
@@ -372,6 +446,12 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
       })
       .eq('id', campaign.id);
 
+    try {
+      await withTimeout(retrainUserLeadModel(supabase, userId), 10_000, 'retrain-lead-model');
+    } catch (err) {
+      logError('runner:retrain-lead-model', err, { userId });
+    }
+
     if (settings.bigqueryEnabled !== false && process.env.BIGQUERY_ENABLED !== 'false') {
       Promise.allSettled((savedLeads || []).map((l) => streamLeadToBigQuery(l as unknown as Lead))).catch(() => {});
     }
@@ -392,13 +472,13 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
   }
 }
 
-function refreshLeadArtifacts(lead: Lead, input: CampaignInput, baseUrl: string): Lead {
+function refreshLeadArtifacts(lead: Lead, input: CampaignInput, baseUrl: string, settings?: AppSettings): Lead {
   const demoUrl = lead.demo_url || `${baseUrl}/demo/${lead.id}`;
   const quality = lead.demo_quality || input.demoQuality || 'low';
   return {
     ...lead,
     demo_quality: quality,
-    demo_prompt: buildDemoPrompt(lead, quality),
+    demo_prompt: buildDemoPrompt(lead, quality, settings),
     outreach_body: buildOutreach({
       company: lead.company_name,
       contactName: lead.contact_name,
@@ -431,7 +511,7 @@ async function mapWithConcurrency<T, R>(
 }
 
 function isMissingExtendedLeadColumn(message: string) {
-  return /schema cache|column/i.test(message) && /(phone|address|rating|reviews_count|source_url|matched_keyword|instagram_url|demo_provider|outreach_sms)/i.test(message);
+  return /schema cache|column/i.test(message) && /(phone|address|rating|reviews_count|source_url|matched_keyword|instagram_url|demo_provider|outreach_sms|hot_rating|model_score|model_reasons)/i.test(message);
 }
 
 function mergeSavedLeadIds(savedLeads: Lead[], analyzedLeads: Lead[]): Lead[] {

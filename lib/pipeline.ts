@@ -1,4 +1,25 @@
-import type { Campaign, CampaignInput, DemoQuality, DigitalSignal, Lead, LeadStatus, OutreachChannel, PipelineResult } from '@/lib/types';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { AppSettings, Campaign, CampaignInput, DemoQuality, DigitalSignal, Lead, LeadStatus, OutreachChannel, PipelineResult } from '@/lib/types';
+
+export async function refreshCampaignCounters(supabase: SupabaseClient, campaignId: string) {
+  const { data: leads } = await supabase
+    .from('leads')
+    .select('status')
+    .eq('campaign_id', campaignId);
+  const rows = leads || [];
+
+  await supabase
+    .from('campaigns')
+    .update({
+      total_prospects: rows.length,
+      qualified: rows.filter((lead) => ['qualified', 'demo_ready', 'outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
+      demos_generated: rows.filter((lead) => ['demo_ready', 'outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
+      outreach_sent: rows.filter((lead) => ['outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
+      replies: rows.filter((lead) => ['replied', 'converted'].includes(lead.status)).length,
+      conversions: rows.filter((lead) => lead.status === 'converted').length
+    })
+    .eq('id', campaignId);
+}
 
 const sourceLabels = {
   google_maps: 'Google Maps',
@@ -87,39 +108,83 @@ export function generateAlgorithmicKeywords(input: CampaignInput): string[] {
   return [...new Set(queries)].slice(0, 8);
 }
 
+const CSV_HEADER_TOKEN_RE = /^(company|company[_\s-]?name|business|business[_\s-]?name|name|organization|org|website|website[_\s-]?url|site|url|domain|email|e-mail|email[_\s-]?address|phone|telephone|mobile|city|state|location|address|niche|industry|category|rating|reviews|reviews[_\s-]?count|contact|contact[_\s-]?name|linkedin|instagram)$/i;
+
+function parseSafeHttpUrl(raw?: string): URL | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function isCsvHeaderRow(cols: string[]): boolean {
+  if (cols.length === 0) return false;
+  if (cols.some((col) => /^https?:\/\//i.test(col) || /\S+@\S+\.\S+/.test(col) || /\+?\d[\d\s().-]{7,}\d/.test(col))) {
+    return false;
+  }
+  const headerMatches = cols.filter((col) => CSV_HEADER_TOKEN_RE.test(col.trim())).length;
+  return cols.length === 1 ? headerMatches === 1 : headerMatches >= 2;
+}
+
 export function parseProspects(
   input: CampaignInput,
   keywords: string[]
 ): ProspectSeed[] {
   const campaignLocations = parseLocations(input.locations);
-  const rows = input.sourcePayload
+  const rawRows = input.sourcePayload
     .split(/\r?\n/)
     .map((line) => line.trim())
-    .filter(Boolean)
+    .filter(Boolean);
+
+  const nonHeaderRows = rawRows
+    .map((row) =>
+      row
+        .split(',')
+        .map((col) => col.trim().replace(/^["']|["']$/g, '').trim())
+        .filter(Boolean)
+    )
+    .filter((cols, idx) => !(idx === 0 && isCsvHeaderRow(cols)) && !isCsvHeaderRow(cols))
     .slice(0, Math.max(1, input.limit || 25));
 
-  return rows.map((row, index) => {
-    const cols = row.split(',').map((col) => col.trim()).filter(Boolean);
-    const firstUrl = cols.find((col) => /^https?:\/\//i.test(col));
-    const email = cols.find((col) => /\S+@\S+\.\S+/.test(col));
-    const phone = cols.find((col) => /\+?\d[\d\s().-]{7,}\d/.test(col));
-    const url = firstUrl || (/^https?:\/\//i.test(cols[0] || '') ? cols[0] : undefined);
-    const companyRaw =
-      /^https?:\/\//i.test(cols[0] || '') && url
-        ? new URL(url).hostname.replace(/^www\./i, '')
-        : cols[0];
-    const city = inferProspectLocation(cols, campaignLocations, index);
-    const matched_keyword = keywords[index % keywords.length] || keywords[0];
+  return nonHeaderRows
+    .map((cols, index) => {
+      const validUrlCol = cols.find((col) => parseSafeHttpUrl(col) !== null);
+      const email = cols.find((col) => /\S+@\S+\.\S+/.test(col));
+      const phone = cols.find((col) => /\+?\d[\d\s().-]{7,}\d/.test(col));
+      const url = validUrlCol;
 
-    return {
-      company_name: titleCase(companyRaw || ''),
-      website_url: url,
-      email,
-      phone,
-      city,
-      matched_keyword
-    };
-  }).filter((prospect) => prospect.company_name || prospect.website_url);
+      let companyRaw = cols[0] || '';
+      if (/^https?:\/\//i.test(companyRaw)) {
+        const parsedFirst = parseSafeHttpUrl(companyRaw);
+        if (parsedFirst) {
+          companyRaw = parsedFirst.hostname.replace(/^www\./i, '');
+        } else {
+          const fallbackName = cols.find(
+            (col, i) => i > 0 && !/^https?:\/\//i.test(col) && !/\S+@\S+\.\S+/.test(col) && !/\+?\d[\d\s().-]{7,}\d/.test(col)
+          );
+          companyRaw = fallbackName || '';
+        }
+      }
+
+      const city = inferProspectLocation(cols, campaignLocations, index);
+      const matched_keyword = keywords[index % keywords.length] || keywords[0];
+
+      return {
+        company_name: titleCase(companyRaw),
+        website_url: url,
+        email,
+        phone,
+        city,
+        matched_keyword
+      };
+    })
+    .filter((prospect) => prospect.company_name || prospect.website_url);
 }
 
 export function buildCampaignName(input: CampaignInput): string {
@@ -228,13 +293,21 @@ export function buildPipeline(
   return { campaign, leads };
 }
 
-export function buildDemoPrompt(lead: Lead, quality: DemoQuality = 'low'): string {
+export function buildDemoPrompt(lead: Lead, quality: DemoQuality = 'low', settings?: AppSettings): string {
   const demoTypeLabel = (lead.demo_type || 'website').replace('_', ' ');
   const signalsList = Array.isArray(lead.signals)
     ? lead.signals.map((signal) => `${signal.label}: ${signal.value.replace(/;/g, ',')}`).join(', ')
     : 'None';
 
   const nicheStyle = getNicheStyleGuidelines(lead.niche || lead.company_name);
+  const ratingText =
+    typeof lead.rating === 'number'
+      ? `${lead.rating}/5 stars${typeof lead.reviews_count === 'number' ? ` (${lead.reviews_count} verified reviews)` : ''}`
+      : 'Not listed (do not invent fake star counts)';
+  const brandLine = settings?.brandName?.trim() ? `- Agency / Studio Brand: ${settings.brandName.trim()}\n` : '';
+  const customInstructionsLine = settings?.customInstructions?.trim()
+    ? `- Custom Agency Instructions: ${settings.customInstructions.trim()}\n`
+    : '';
 
   // LOW USAGE MODE (Fast, Clean, Cost-Efficient, Core Essentials)
   if (quality === 'low') {
@@ -245,16 +318,20 @@ TARGET PROSPECT INFORMATION:
 - Decision Maker: ${lead.contact_name || 'Business Owner'}
 - Industry / Niche: ${lead.niche || 'High-Ticket Services'}
 - City / Market: ${lead.city || 'Local Market'}
+- Address: ${lead.address || lead.city || 'Local Service Area'}
+- Phone: ${lead.phone || 'Available on request'}
+- Current Website: ${lead.website_url || 'No existing website'}
+- Google Rating & Reviews: ${ratingText}
 - Specific Conversion Vulnerability to Fix: "${lead.weakness}"
-
+${brandLine}${customInstructionsLine}
 CORE SECTIONS TO BUILD:
-1. Navigation Bar: Sticky header with brand logo "${lead.company_name}", phone button, and "Book Consultation" CTA button.
-2. Hero Section: Direct value proposition tailored to ${lead.niche} in ${lead.city || 'the area'}, trust badge, and primary booking CTA.
+1. Navigation Bar: Sticky header with brand logo "${lead.company_name}", phone button (${lead.phone || 'Call Now'}), and "Book Consultation" CTA button.
+2. Hero Section: Direct value proposition tailored to ${lead.niche} in ${lead.city || 'the area'}, real trust badge (${typeof lead.rating === 'number' ? `${lead.rating}★ (${lead.reviews_count || 0} reviews)` : 'Trusted Local Provider'}), and primary booking CTA.
 3. Problem & Solution Banner: Explicitly addresses "${lead.weakness}" with a clear modern solution.
 4. Services & Pricing Grid: 3 core service packages with clear transparent pricing and direct booking CTA buttons.
 5. Interactive 1-Click Booking Widget: Interactive appointment scheduler / quote request form in the page.
-6. Testimonials & Social Proof: 2 client review cards with 5-star badges.
-7. Mobile Footer: Clean footer with direct call/booking button.
+6. Testimonials & Social Proof: 2 realistic local review cards reflecting ${lead.city || 'the service area'}.
+7. Mobile Footer: Clean footer with real address (${lead.address || lead.city || 'Local Area'}), phone (${lead.phone || 'Contact Online'}), and quick booking button.
 
 DESIGN SPECIFICATIONS:
 - Color Palette: ${nicheStyle.colorTheme}.
@@ -269,25 +346,29 @@ TARGET PROSPECT INTELLIGENCE:
 - Decision Maker: ${lead.contact_name || 'Business Owner'}
 - Industry / Niche: ${lead.niche || 'High-Ticket Services'}
 - City / Market: ${lead.city || 'Local Market'}
+- Street Address: ${lead.address || lead.city || 'Local Service Area'}
+- Direct Phone: ${lead.phone || 'Available on request'}
+- Existing Website: ${lead.website_url || 'No existing website'}
+- Verified Rating & Reviews: ${ratingText}
 - Critical Digital Vulnerability to Solve: "${lead.weakness}"
 - Lead Qualification Reason: "${lead.qualification_reason}"
 - Audit Signals & Social Data: ${signalsList}
-
+${brandLine}${customInstructionsLine}
 HIGH-END ARCHITECTURE & ADVANCED INTERACTIVE FEATURES:
-1. Luxury Glassmorphism Header: Sticky translucent glassmorphic nav (backdrop-blur-xl bg-white/80 dark:bg-slate-900/80 border-b border-gray-200/60), brand monogram logo, interactive navigation links with hover capsules, live status badge ("⚡ Accepting New Appointments in ${lead.city || 'Your Area'}"), phone quick-call, and glowing "Book VIP Consultation" CTA.
-2. High-Impact Hero Showcase: Dynamic hero section with subtle gradient glow, animated trust pills, high-conversion headline targeting high-value ${lead.niche} clients in ${lead.city || 'the area'}, verified rating card (4.95★ over 320+ verified local engagements), instant interactive 3-question quick consultation launcher, and live consultation preview card.
+1. Luxury Glassmorphism Header: Sticky translucent glassmorphic nav (backdrop-blur-xl bg-white/80 dark:bg-slate-900/80 border-b border-gray-200/60), brand monogram logo, interactive navigation links with hover capsules, live status badge ("⚡ Accepting New Appointments in ${lead.city || 'Your Area'}"), phone quick-call (${lead.phone || 'Direct Call'}), and glowing "Book VIP Consultation" CTA.
+2. High-Impact Hero Showcase: Dynamic hero section with subtle gradient glow, animated trust pills, high-conversion headline targeting high-value ${lead.niche} clients in ${lead.city || 'the area'}, ${typeof lead.rating === 'number' ? `verified rating card (${lead.rating}★ over ${lead.reviews_count || 0} verified local reviews)` : 'verified local trust card'}, instant interactive 3-question quick consultation launcher, and live consultation preview card.
 3. Deep Problem & Transformation Showcase: Interactive Before-vs-After comparison module directly showcasing how "${lead.company_name}" eradicates "${lead.weakness}" with streamlined modern client onboarding.
 4. Interactive Multi-Step Instant Quote & Cost Calculator: Stateful interactive widget with dynamic sliders (project size, service tier, turnaround time) calculating realistic estimated investment and 1-click booking locked-in rate.
 5. Interactive Tabbed Capability & Service Matrix: 6 comprehensive, deeply detailed service packages with expandable feature checklists, deliverables, turnaround times, guarantee badges, and instant booking modal triggers.
 6. Interactive Client Booking Calendar Drawer: Real-time interactive date & time slot picker with service selection, confirmation step, and calendar sync cues.
-7. Verified Local Client Case Studies & Video Testimonials: 4 rich testimonial cards with star ratings, verified buyer badges from ${lead.city || 'the region'}, transformation metrics (e.g. "+340% ROI, 2-day turnaround"), and client avatar badges.
+7. Verified Local Client Case Studies & Testimonials: 4 rich testimonial cards with star ratings, verified buyer badges from ${lead.city || 'the region'}, transformation metrics, and client avatar badges.
 8. Interactive FAQ with Search & Accordion: 5 rich expandable questions resolving client objections, payment terms, and scheduling guarantees.
-9. Floating Mobile Quick-Conversion Bar: Fixed bottom mobile dock with 1-tap call, instant SMS, and direct booking trigger for maximum mobile conversions.
+9. Floating Mobile Quick-Conversion Bar: Fixed bottom mobile dock with 1-tap call (${lead.phone || 'Call'}), instant SMS, and direct booking trigger for maximum mobile conversions.
 
 LUXURY DESIGN TOKENS & VISUAL POLISH:
 - Color Harmony: ${nicheStyle.colorTheme} paired with obsidian/slate dark-mode accents and luminous highlights.
 - Styling: Premium typography, glassmorphism cards, micro-borders (border border-white/20), subtle drop shadows (shadow-2xl shadow-blue-500/10), interactive hover micro-transitions (hover:-translate-y-1 transition-all duration-300).
-- Code Standard: Complete, self-contained React + Next.js + Tailwind CSS component using Lucide icons, full state interactivity, and rich realistic copy.`;
+- Code Standard: Complete, self-contained React + Next.js + Tailwind CSS component using Lucide icons, full state interactivity, and rich realistic copy grounded in the prospect's real facts.`;
 }
 
 export function generateOutreachSubject(company: string, city?: string): string {

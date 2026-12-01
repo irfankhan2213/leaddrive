@@ -2,8 +2,9 @@ import { NextResponse } from 'next/server';
 import { requireUser } from '@/lib/api-auth';
 import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { logError } from '@/lib/http';
-import type { SupabaseClient } from '@supabase/supabase-js';
-import type { LeadStatus } from '@/lib/types';
+import { retrainUserLeadModel } from '@/lib/lead-model';
+import { refreshCampaignCounters } from '@/lib/pipeline';
+import type { HotLeadRating, LeadStatus } from '@/lib/types';
 
 const statuses: LeadStatus[] = [
   'new',
@@ -16,6 +17,8 @@ const statuses: LeadStatus[] = [
   'replied',
   'converted'
 ];
+
+const hotRatings: HotLeadRating[] = ['hot', 'warm', 'cold'];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -31,24 +34,63 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
     return NextResponse.json({ error: 'Invalid lead id.' }, { status: 400 });
   }
 
-  const body = (await req.json()) as {
+  let body: {
     status?: LeadStatus;
     reply_text?: string;
     demo_url?: string;
     email?: string;
+    hot_rating?: HotLeadRating;
   };
+  try {
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
+
+  if (body.status !== undefined && !statuses.includes(body.status)) {
+    return NextResponse.json({ error: 'Invalid status.' }, { status: 400 });
+  }
+
+  if (body.hot_rating !== undefined && !hotRatings.includes(body.hot_rating)) {
+    return NextResponse.json({ error: "Invalid hot_rating. Expected 'hot', 'warm', or 'cold'." }, { status: 400 });
+  }
+
+  let validatedDemoUrl: string | undefined;
+  if (body.demo_url !== undefined) {
+    validatedDemoUrl = String(body.demo_url).trim().slice(0, 2000);
+    if (!/^https?:\/\//i.test(validatedDemoUrl)) {
+      return NextResponse.json({ error: 'demo_url must start with http:// or https://.' }, { status: 400 });
+    }
+  }
+
+  const { data: existingLead, error: loadErr } = await auth.supabase
+    .from('leads')
+    .select('id, status, replies')
+    .eq('id', id)
+    .maybeSingle();
+
+  if (loadErr) {
+    logError('PATCH /api/leads/[id]:load', loadErr, { leadId: id });
+    return NextResponse.json({ error: loadErr.message }, { status: 500 });
+  }
+  if (!existingLead) {
+    return NextResponse.json({ error: 'Lead not found.' }, { status: 404 });
+  }
 
   const updates: Record<string, unknown> = {};
+  const statusChanged = Boolean(body.status && body.status !== existingLead.status);
+
   if (body.status) {
-    if (!statuses.includes(body.status)) {
-      return NextResponse.json({ error: 'Invalid status.' }, { status: 400 });
-    }
     updates.status = body.status;
-    if (body.status === 'replied' || body.status === 'converted') updates.replies = 1;
+    if (body.status === 'replied' || body.status === 'converted') {
+      const currentReplies = typeof existingLead.replies === 'number' ? existingLead.replies : 0;
+      updates.replies = Math.max(1, currentReplies);
+    }
   }
   if (body.reply_text !== undefined) updates.reply_text = String(body.reply_text).slice(0, 10_000);
-  if (body.demo_url !== undefined) updates.demo_url = String(body.demo_url).slice(0, 2000);
+  if (validatedDemoUrl !== undefined) updates.demo_url = validatedDemoUrl;
   if (body.email !== undefined) updates.email = String(body.email).slice(0, 320).trim();
+  if (body.hot_rating !== undefined) updates.hot_rating = body.hot_rating;
 
   if (Object.keys(updates).length === 0) {
     return NextResponse.json({ error: 'No updates provided.' }, { status: 400 });
@@ -58,16 +100,18 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   let { data, error } = await auth.supabase.from('leads').update(updates).eq('id', id).select().single();
   if (error && body.reply_text !== undefined && error.message.includes('reply_text')) {
     delete updates.reply_text;
-    const retry = await auth.supabase.from('leads').update(updates).eq('id', id).select().single();
-    data = retry.data;
-    error = retry.error;
+    if (Object.keys(updates).length > 0) {
+      const retry = await auth.supabase.from('leads').update(updates).eq('id', id).select().single();
+      data = retry.data;
+      error = retry.error;
+    }
   }
   if (error) {
     logError('PATCH /api/leads/[id]', error, { leadId: id });
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 
-  if (body.status === 'replied' || body.status === 'converted') {
+  if (statusChanged && (body.status === 'replied' || body.status === 'converted')) {
     await auth.supabase.from('outreach_events').insert({
       lead_id: id,
       event_type: body.status === 'replied' ? 'replied' : 'converted',
@@ -77,6 +121,18 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
 
   if (data?.campaign_id) {
     await refreshCampaignCounters(auth.supabase, data.campaign_id);
+  }
+
+  const shouldRetrain =
+    body.hot_rating !== undefined ||
+    (statusChanged && (body.status === 'replied' || body.status === 'converted' || body.status === 'skipped'));
+
+  if (shouldRetrain) {
+    try {
+      await retrainUserLeadModel(auth.supabase, auth.user.id);
+    } catch (retrainErr) {
+      logError('PATCH /api/leads/[id]:retrain', retrainErr, { leadId: id });
+    }
   }
 
   return NextResponse.json({ lead: data });
@@ -113,24 +169,4 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
   }
 
   return NextResponse.json({ success: true, deletedId: id });
-}
-
-async function refreshCampaignCounters(supabase: SupabaseClient, campaignId: string) {
-  const { data: leads } = await supabase
-    .from('leads')
-    .select('status')
-    .eq('campaign_id', campaignId);
-  const rows = leads || [];
-
-  await supabase
-    .from('campaigns')
-    .update({
-      total_prospects: rows.length,
-      qualified: rows.filter((lead) => ['qualified', 'demo_ready', 'outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
-      demos_generated: rows.filter((lead) => ['demo_ready', 'outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
-      outreach_sent: rows.filter((lead) => ['outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
-      replies: rows.filter((lead) => ['replied', 'converted'].includes(lead.status)).length,
-      conversions: rows.filter((lead) => lead.status === 'converted').length
-    })
-    .eq('id', campaignId);
 }

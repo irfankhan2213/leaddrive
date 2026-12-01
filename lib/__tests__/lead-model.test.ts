@@ -1,0 +1,431 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Lead, OutreachEvent } from '../types';
+import type * as LeadModelModule from '../lead-model';
+
+const {
+  buildLearnedSearchGuidance,
+  createEmptyLeadModel,
+  extractLeadFeatures,
+  LEAD_FEATURE_NAMES,
+  loadUserLeadModel,
+  predictLeadQuality,
+  retrainUserLeadModel,
+  saveUserLeadModel,
+  toLeadModelSummary,
+  trainLeadModel,
+} = (await import(new URL('../lead-model.ts', import.meta.url).href)) as typeof LeadModelModule;
+
+function makeLead(overrides: Partial<Lead> & { id: string }): Lead {
+  return {
+    company_name: 'Test Co',
+    niche: 'Local Services',
+    source: 'google_maps',
+    status: 'qualified',
+    fit_score: 70,
+    weakness: 'Missing booking CTA',
+    qualification_reason: 'Test lead',
+    signals: [],
+    demo_type: 'website',
+    demo_prompt: '',
+    outreach_subject: 'Quick idea',
+    outreach_body: 'Hi there',
+    opens: 0,
+    clicks: 0,
+    replies: 0,
+    created_at: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  };
+}
+
+test('extractLeadFeatures extracts all 13 normalized features from fields and signals', () => {
+  const lead = makeLead({
+    id: 'l-features',
+    niche: 'Cosmetic Dental Clinic',
+    email: 'owner@brightsmile.com',
+    phone: '+1 512 555 0199',
+    website_url: 'https://brightsmile.com',
+    instagram_url: 'https://instagram.com/brightsmile',
+    linkedin_url: 'https://linkedin.com/company/brightsmile',
+    rating: 4.8,
+    reviews_count: 180,
+    weakness: 'Mobile performance is weak enough to lose high-intent visitors.',
+    signals: [
+      { label: 'Performance', value: '38/100', severity: 'critical' },
+      { label: 'SEO', value: '62/100', severity: 'warning' },
+      { label: 'Mobile viewport', value: 'Missing responsive viewport signal', severity: 'critical' },
+      { label: 'Conversion CTA', value: 'No obvious booking/demo CTA detected', severity: 'critical' },
+      { label: 'Architecture', value: 'SPA layout detected', severity: 'warning' },
+    ],
+  });
+
+  const features = extractLeadFeatures(lead);
+
+  for (const name of LEAD_FEATURE_NAMES) {
+    assert.equal(typeof features[name], 'number', `feature ${name} should be numeric`);
+  }
+  assert.equal(features.has_email, 1);
+  assert.equal(features.has_phone, 1);
+  assert.equal(features.has_website, 1);
+  assert.equal(features.has_instagram, 1);
+  assert.equal(features.has_linkedin, 1);
+  assert.ok(features.rating_norm > 0.9 && features.rating_norm <= 1);
+  assert.ok(features.reviews_log > 0.5 && features.reviews_log <= 1);
+  assert.equal(features.low_perf, 1);
+  assert.equal(features.low_seo, 1);
+  assert.equal(features.no_viewport, 1);
+  assert.equal(features.no_booking_cta, 1);
+  assert.equal(features.is_spa, 1);
+  assert.equal(features.high_ticket_niche, 1);
+});
+
+test('trainLeadModel separates hot/converted leads from cold/skipped leads and generates guidance', () => {
+  const leads: Lead[] = [
+    // Winning leads: Dental / Austin / Google Maps / high-ticket + email + low perf + no booking CTA
+    makeLead({
+      id: 'win-1',
+      company_name: 'Austin Dental Studio',
+      niche: 'Dental Clinics',
+      city: 'Austin',
+      source: 'google_maps',
+      matched_keyword: 'cosmetic dentist Austin',
+      email: 'team@austindental.com',
+      phone: '512-555-0101',
+      website_url: 'https://austindental.com',
+      rating: 4.9,
+      reviews_count: 240,
+      status: 'converted',
+      hot_rating: 'hot',
+      weakness: 'No obvious booking CTA on mobile',
+      signals: [
+        { label: 'Performance', value: '42/100', severity: 'critical' },
+        { label: 'Conversion CTA', value: 'No obvious booking/demo CTA detected', severity: 'critical' },
+      ],
+    }),
+    makeLead({
+      id: 'win-2',
+      company_name: 'Lone Star Orthodontics',
+      niche: 'Dental Clinics',
+      city: 'Austin',
+      source: 'google_maps',
+      matched_keyword: 'cosmetic dentist Austin',
+      email: 'hello@lonestarortho.com',
+      phone: '512-555-0102',
+      website_url: 'https://lonestarortho.com',
+      rating: 4.7,
+      reviews_count: 150,
+      status: 'replied',
+      replies: 1,
+      weakness: 'Mobile performance is weak enough to lose visitors',
+      signals: [
+        { label: 'Performance', value: '45/100', severity: 'critical' },
+        { label: 'Conversion CTA', value: 'No obvious booking/demo CTA detected', severity: 'critical' },
+      ],
+    }),
+    makeLead({
+      id: 'win-3',
+      company_name: 'Hill Country Med Spa',
+      niche: 'Med Spa',
+      city: 'Austin',
+      source: 'google_maps',
+      matched_keyword: 'med spa Austin',
+      email: 'care@hillcountryspa.com',
+      phone: '512-555-0103',
+      website_url: 'https://hillcountryspa.com',
+      rating: 4.8,
+      reviews_count: 190,
+      status: 'outreach_sent',
+      hot_rating: 'hot',
+      weakness: 'No obvious booking CTA detected',
+      signals: [
+        { label: 'Performance', value: '48/100', severity: 'critical' },
+        { label: 'Conversion CTA', value: 'No obvious booking/demo CTA detected', severity: 'critical' },
+      ],
+    }),
+    makeLead({
+      id: 'win-4',
+      company_name: 'Barton Creek Implant Center',
+      niche: 'Dental Clinics',
+      city: 'Austin',
+      source: 'google_maps',
+      matched_keyword: 'cosmetic dentist Austin',
+      email: 'info@bartoncreekdental.com',
+      phone: '512-555-0104',
+      website_url: 'https://bartoncreekdental.com',
+      rating: 4.9,
+      reviews_count: 310,
+      status: 'qualified',
+      weakness: 'Slow mobile performance and missing booking flow',
+      signals: [{ label: 'Performance', value: '40/100', severity: 'critical' }],
+    }),
+    // Losing leads: generic retail / Dallas / csv / missing email/phone / cold or skipped
+    makeLead({
+      id: 'loss-1',
+      company_name: 'Bob Gift Shop',
+      niche: 'Gift Shop',
+      city: 'Dallas',
+      source: 'csv',
+      matched_keyword: 'gift shop Dallas',
+      rating: 3.1,
+      reviews_count: 4,
+      status: 'skipped',
+      hot_rating: 'cold',
+      weakness: 'Modern fast website already has booking',
+      signals: [{ label: 'Performance', value: '92/100', severity: 'positive' }],
+    }),
+    makeLead({
+      id: 'loss-2',
+      company_name: 'Metro Bakery',
+      niche: 'Bakery',
+      city: 'Dallas',
+      source: 'csv',
+      matched_keyword: 'bakery Dallas',
+      rating: 3.4,
+      reviews_count: 6,
+      status: 'skipped',
+      weakness: 'General layout polish',
+      signals: [{ label: 'Performance', value: '90/100', severity: 'positive' }],
+    }),
+    makeLead({
+      id: 'loss-3',
+      company_name: 'Corner Laundromat',
+      niche: 'Laundromat',
+      city: 'Dallas',
+      source: 'csv',
+      matched_keyword: 'laundromat Dallas',
+      rating: 2.9,
+      reviews_count: 2,
+      status: 'outreach_sent',
+      hot_rating: 'cold',
+      weakness: 'Minor copy tweak',
+      signals: [{ label: 'Performance', value: '88/100', severity: 'positive' }],
+    }),
+    makeLead({
+      id: 'loss-4',
+      company_name: 'Quick Print Kiosk',
+      niche: 'Printing',
+      city: 'Dallas',
+      source: 'csv',
+      matched_keyword: 'printing Dallas',
+      rating: 3.2,
+      reviews_count: 5,
+      status: 'outreach_sent',
+      suppressed: true,
+      weakness: 'Minor spacing tweak',
+      signals: [{ label: 'Performance', value: '94/100', severity: 'positive' }],
+    }),
+    // Unlabeled lead should be ignored in sampleCount
+    makeLead({
+      id: 'unlabeled-1',
+      company_name: 'Fresh Prospect',
+      niche: 'Dental Clinics',
+      status: 'new',
+    }),
+  ];
+
+  // win-4 gains positive label via outreach conversion event
+  const events: OutreachEvent[] = [
+    {
+      id: 'evt-1',
+      lead_id: 'win-4',
+      event_type: 'converted',
+      created_at: '2026-01-02T00:00:00.000Z',
+    },
+  ];
+
+  const model = trainLeadModel(leads, events);
+
+  assert.equal(model.sampleCount, 8);
+  assert.equal(model.positiveCount, 4);
+  assert.ok(model.accuracy >= 0.85, `Expected high training accuracy, got ${model.accuracy}`);
+  assert.ok(model.weights.has_email > 0, 'has_email should have positive weight');
+  assert.ok(model.weights.high_ticket_niche > 0, 'high_ticket_niche should have positive weight');
+
+  // Predict on unseen hot-profile vs cold-profile lead
+  const hotCandidate = makeLead({
+    id: 'test-hot',
+    company_name: 'Zilker Dental Care',
+    niche: 'Dental Clinics',
+    city: 'Austin',
+    source: 'google_maps',
+    matched_keyword: 'cosmetic dentist Austin',
+    email: 'dr@zilkerdental.com',
+    phone: '512-555-0199',
+    website_url: 'https://zilkerdental.com',
+    rating: 4.8,
+    reviews_count: 200,
+    weakness: 'Slow mobile performance and missing booking CTA',
+    signals: [
+      { label: 'Performance', value: '41/100', severity: 'critical' },
+      { label: 'Conversion CTA', value: 'No obvious booking/demo CTA detected', severity: 'critical' },
+    ],
+  });
+
+  const coldCandidate = makeLead({
+    id: 'test-cold',
+    company_name: 'Random Copy Shop',
+    niche: 'Printing',
+    city: 'Dallas',
+    source: 'csv',
+    matched_keyword: 'printing Dallas',
+    rating: 3.0,
+    reviews_count: 3,
+    weakness: 'Minor copy tweak',
+    signals: [{ label: 'Performance', value: '95/100', severity: 'positive' }],
+  });
+
+  const hotPred = predictLeadQuality(hotCandidate, model);
+  const coldPred = predictLeadQuality(coldCandidate, model);
+
+  assert.ok(hotPred.score >= 75, `Expected hot candidate score >= 75, got ${hotPred.score}`);
+  assert.ok(coldPred.score <= 30, `Expected cold candidate score <= 30, got ${coldPred.score}`);
+  assert.ok(hotPred.probability > coldPred.probability + 0.4);
+  assert.ok(hotPred.reasons.length >= 2);
+  assert.ok(coldPred.reasons.length >= 1);
+
+  // Verify Laplace-smoothed segment stats & search guidance
+  const guidance = buildLearnedSearchGuidance(model);
+  assert.ok(guidance.boostNiches.includes('Dental Clinics'));
+  assert.ok(guidance.boostKeywords.includes('cosmetic dentist Austin'));
+  assert.ok(guidance.boostCities.includes('Austin'));
+  assert.ok(guidance.summary.includes('Dental Clinics'));
+  assert.ok(guidance.summary.includes('Austin'));
+
+  const summary = toLeadModelSummary(model);
+  assert.equal(summary.isTrained, true);
+  assert.ok(summary.topPositiveDrivers.length > 0);
+  assert.equal(summary.topNiches[0].label, 'Dental Clinics');
+  assert.ok(summary.topNiches[0].winRate > 0.7 && summary.topNiches[0].winRate < 1);
+});
+
+test('predictLeadQuality falls back cleanly on untrained empty model', () => {
+  const empty = createEmptyLeadModel();
+  const lead = makeLead({
+    id: 'prior-1',
+    niche: 'HVAC Services',
+    email: 'dispatch@coolair.com',
+    website_url: 'https://coolair.com',
+    rating: 4.6,
+    reviews_count: 85,
+  });
+
+  const pred = predictLeadQuality(lead, empty);
+  assert.ok(pred.score >= 1 && pred.score <= 100);
+  assert.ok(pred.probability > 0 && pred.probability < 1);
+  assert.ok(pred.reasons.length >= 1);
+  assert.equal(buildLearnedSearchGuidance(empty).summary, '');
+});
+
+test('loadUserLeadModel, saveUserLeadModel, and retrainUserLeadModel handle missing table gracefully and persist when available', async () => {
+  const missingTableClient = {
+    from(table: string) {
+      if (table === 'lead_models') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  async maybeSingle() {
+                    return {
+                      data: null,
+                      error: { message: 'relation "public.lead_models" does not exist' },
+                    };
+                  },
+                };
+              },
+            };
+          },
+          async upsert() {
+            return { error: { message: 'Could not find the table public.lead_models in the schema cache' } };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  } as unknown as SupabaseClient;
+
+  const loadedFallback = await loadUserLeadModel('user-1', missingTableClient);
+  assert.equal(loadedFallback.sampleCount, 0);
+
+  const savedFallback = await saveUserLeadModel('user-1', loadedFallback, missingTableClient);
+  assert.equal(savedFallback, false);
+
+  // Working mock client for retrainUserLeadModel
+  let persistedRow: Record<string, unknown> | null = null;
+  const mockLeads = [
+    makeLead({ id: 'a1', niche: 'Law Firms', city: 'Chicago', email: 'a@law.com', hot_rating: 'hot' }),
+    makeLead({ id: 'a2', niche: 'Law Firms', city: 'Chicago', email: 'b@law.com', status: 'converted' }),
+    makeLead({ id: 'a3', niche: 'Bakery', city: 'Miami', status: 'skipped', hot_rating: 'cold' }),
+  ];
+  const mockEvents = [{ id: 'e1', lead_id: 'a2', event_type: 'converted', created_at: '2026-01-02T00:00:00.000Z' }];
+
+  const workingClient = {
+    from(table: string) {
+      if (table === 'leads') {
+        return {
+          select() {
+            return {
+              eq() {
+                return {
+                  order() {
+                    return {
+                      async limit() {
+                        return { data: mockLeads, error: null };
+                      },
+                    };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      if (table === 'outreach_events') {
+        return {
+          select() {
+            return {
+              in() {
+                return {
+                  async limit() {
+                    return { data: mockEvents, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      if (table === 'lead_models') {
+        return {
+          async upsert(row: Record<string, unknown>) {
+            persistedRow = row;
+            return { error: null };
+          },
+          select() {
+            return {
+              eq() {
+                return {
+                  async maybeSingle() {
+                    return { data: persistedRow, error: null };
+                  },
+                };
+              },
+            };
+          },
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    },
+  } as unknown as SupabaseClient;
+
+  const retrained = await retrainUserLeadModel(workingClient, 'user-1');
+  assert.equal(retrained.sampleCount, 3);
+  assert.equal(retrained.positiveCount, 2);
+  assert.ok(persistedRow !== null);
+
+  const reloaded = await loadUserLeadModel('user-1', workingClient);
+  assert.equal(reloaded.sampleCount, 3);
+  assert.equal(reloaded.positiveCount, 2);
+  assert.equal(reloaded.segmentStats.niche['law firms'].wins, 2);
+});

@@ -40,11 +40,12 @@ export default async function DemoPage({
     .replace(/\b\w/g, (char) => char.toUpperCase());
 
   const weakness = lead?.weakness || 'Mobile booking path is unoptimized for local search traffic.';
-  const hasLiveV0Demo = Boolean(lead?.demo_url && /^https?:\/\//i.test(lead.demo_url) && !lead.demo_url.includes('/demo/'));
+  const safeDemoUrl = lead?.demo_url && /^https?:\/\//i.test(lead.demo_url) ? lead.demo_url : null;
+  const hasLiveV0Demo = Boolean(safeDemoUrl && !safeDemoUrl.includes('/demo/'));
   const strategy = decodeAgenticStrategy(getQueryValue(query.strategy)) || published?.strategy || decodeAgenticStrategy(lead?.demo_prompt);
   const isAgenticDemo = Boolean(getQueryValue(query.strategy) || getQueryValue(query.engine) === 'agentic' || lead?.demo_provider === 'agentic' || strategy);
 
-  if (hasLiveV0Demo) {
+  if (hasLiveV0Demo && safeDemoUrl) {
     const providerLabel = lead?.demo_provider === 'hybrid' ? 'Hybrid Live Site' : 'v0 Live Site';
     return (
       <main className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans selection:bg-blue-600 selection:text-white">
@@ -66,7 +67,7 @@ export default async function DemoPage({
 
           <div className="flex items-center gap-2 sm:gap-3">
             <a
-              href={lead?.demo_url || '#'}
+              href={safeDemoUrl}
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-md shadow-blue-600/30"
@@ -75,7 +76,7 @@ export default async function DemoPage({
               <ExternalLink size={13} />
             </a>
             <Link
-              href="/"
+              href="/dashboard"
               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-all border border-slate-700"
             >
               <span>Back to Dashboard</span>
@@ -98,7 +99,7 @@ export default async function DemoPage({
           <div className="flex-1 w-full bg-slate-950 p-2 sm:p-4 flex items-center justify-center min-h-[calc(100vh-120px)]">
             <div className="w-full h-full min-h-[750px] rounded-2xl overflow-hidden border border-slate-800 bg-white shadow-2xl flex flex-col">
               <iframe
-                src={lead?.demo_url || ''}
+                src={safeDemoUrl}
                 className="w-full flex-1 border-0 min-h-[750px]"
                 title={`${name} v0 Live AI Application`}
                 allow="accelerometer; autoplay; camera; encrypted-media; geolocation; gyroscope; microphone"
@@ -147,7 +148,7 @@ export default async function DemoPage({
 
           <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
             <Link
-              href="/"
+              href="/dashboard"
               className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold transition-all shadow-lg shadow-blue-600/25"
             >
               <Sparkles size={14} />

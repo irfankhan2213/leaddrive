@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
@@ -27,12 +27,17 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
   // Secret fields start empty: the server never returns them. Submitting an
   // empty field keeps the stored credential; typing a new one replaces it.
   const [form, setForm] = useState<Partial<AppSettings>>({ ...settings });
-  const [configured] = useState<Record<string, boolean>>(settings.configured || {});
+  const [configured, setConfigured] = useState<Record<string, boolean>>(settings.configured || {});
   const [showAiKey, setShowAiKey] = useState(false);
   const [showV0Key, setShowV0Key] = useState(false);
   const [showResendKey, setShowResendKey] = useState(false);
   const [showTwilioAuth, setShowTwilioAuth] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+
+  useEffect(() => {
+    setForm({ ...settings });
+    setConfigured(settings.configured || {});
+  }, [settings]);
 
   const secretPlaceholder = (key: string, hint: string) =>
     configured[key] ? 'Configured — enter a new key to replace it' : hint;
@@ -40,33 +45,22 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
   const vertexModels = [
     { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Active & Verified in us-central1 - Sub-Second)' },
     { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Deep Enterprise Strategy & Reasoning)' },
-    { value: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash (Flagship AI Agents & Code Engine)' },
-    { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Token Optimized Agent Workflows)' },
-    { value: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro (Frontier Multimodal & Prospect Audits)' },
-    { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (High Throughput Production)' },
-    { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Low Latency Automation)' },
-    { value: 'claude-opus-5', label: 'Claude Opus 5 (Vertex AI Model Garden)' },
-    { value: 'claude-sonnet-5', label: 'Claude Sonnet 5 (Vertex AI Model Garden)' },
+    { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Low Latency & Cost Saver)' },
+    { value: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Stable High-Throughput)' },
+    { value: 'claude-3-7-sonnet-20250219', label: 'Claude 3.7 Sonnet (Vertex AI Model Garden)' },
+    { value: 'claude-3-5-sonnet-20241022', label: 'Claude 3.5 Sonnet (Vertex AI Model Garden)' },
     { value: 'custom', label: 'Custom Model / Endpoint (Enter Below)' }
   ];
 
   const geminiModels = [
     { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (Google AI Flagship)' },
-    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Enterprise Strategy)' },
-    { value: 'gemini-3.7-flash', label: 'Gemini 3.7 Flash (AI Agent Specialist)' },
-    { value: 'gemini-3.6-flash', label: 'Gemini 3.6 Flash (Production Workhorse)' },
-    { value: 'gemini-3.5-pro', label: 'Gemini 3.5 Pro (Frontier Reasoning)' },
-    { value: 'gemini-3.5-flash', label: 'Gemini 3.5 Flash (High Throughput)' },
-    { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Cost Saver)' },
+    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (Enterprise Strategy & Reasoning)' },
+    { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite (Low Latency & Cost Saver)' },
+    { value: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash (Stable Production Workhorse)' },
     { value: 'custom', label: 'Custom Model ID (Enter Below)' }
   ];
 
   const anthropicModels = [
-    { value: 'claude-opus-5', label: 'Claude Opus 5 (Flagship 1M Context & Agentic Coding)' },
-    { value: 'claude-sonnet-5', label: 'Claude Sonnet 5 (Flagship Speed & High Intelligence)' },
-    { value: 'claude-fable-5', label: 'Claude Fable 5 (Top-Tier Mythos-Class Reasoning)' },
-    { value: 'claude-opus-4-8', label: 'Claude Opus 4.8 (Advanced Agentic Analysis)' },
-    { value: 'claude-haiku-4-5', label: 'Claude Haiku 4.5 (Ultra-Fast High-Volume Automation)' },
     { value: 'claude-3-7-sonnet-20250219', label: 'Claude 3.7 Sonnet (Hybrid & Extended Reasoning)' },
     { value: 'claude-3-5-sonnet-20241022', label: 'Claude 3.5 Sonnet (High-Craft Precision)' },
     { value: 'claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku (Fast & Cost Efficient)' },
@@ -464,7 +458,7 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
                       type="text"
                       value={form.vertexModel || ''}
                       onChange={(e) => setForm({ ...form, vertexModel: e.target.value, aiModel: e.target.value })}
-                      placeholder="e.g. gemini-2.5-flash or gemini-3.7-flash"
+                      placeholder="e.g. gemini-2.5-flash or gemini-2.5-pro"
                       className="field text-xs font-mono bg-gray-50 py-1.5"
                     />
                   </div>

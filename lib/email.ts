@@ -7,6 +7,7 @@ export interface SendEmailParams {
   bodyText: string;
   lead: Lead;
   settings?: Partial<AppSettings>;
+  baseUrl?: string;
 }
 
 export interface EmailSendResult {
@@ -29,7 +30,7 @@ export async function sendResendEmail(params: SendEmailParams): Promise<EmailSen
     };
   }
 
-  const html = renderProfessionalEmailHtml(params.bodyText, params.lead, fromName);
+  const html = renderProfessionalEmailHtml(params.bodyText, params.lead, fromName, params.baseUrl);
 
   try {
     const res = await fetch('https://api.resend.com/emails', {
@@ -71,11 +72,22 @@ export async function sendResendEmail(params: SendEmailParams): Promise<EmailSen
   }
 }
 
-export function renderProfessionalEmailHtml(text: string, lead: Lead, senderName: string): string {
-  const baseUrl = process.env.APP_BASE_URL || 'http://localhost:3000';
-  const demoUrl = lead.demo_url || `${baseUrl}/demo/${lead.id}`;
+export function renderProfessionalEmailHtml(
+  text: string,
+  lead: Lead,
+  senderName: string,
+  baseUrl?: string
+): string {
+  const rawBaseUrl = (baseUrl || process.env.APP_BASE_URL || 'http://localhost:3000').replace(/\/+$/, '');
+  const resolvedBaseUrl = /^https?:\/\//i.test(rawBaseUrl) ? rawBaseUrl : 'http://localhost:3000';
+  const rawDemoUrl = lead.demo_url?.trim() || '';
+  const safeDemoUrl = /^https?:\/\//i.test(rawDemoUrl)
+    ? rawDemoUrl
+    : `${resolvedBaseUrl}/demo/${encodeURIComponent(lead.id)}`;
+  const trackedDemoUrl = `${resolvedBaseUrl}/api/track/click?leadId=${encodeURIComponent(lead.id)}&target=${encodeURIComponent(safeDemoUrl)}`;
   const companyName = escapeHtml(lead.company_name || 'your business');
-  const unsubscribeUrl = `${baseUrl}/api/unsubscribe?leadId=${encodeURIComponent(lead.id)}&sig=${signLeadId(lead.id)}`;
+  const safeSenderName = escapeHtml(senderName || 'LeadDrive Team');
+  const unsubscribeUrl = `${resolvedBaseUrl}/api/unsubscribe?leadId=${encodeURIComponent(lead.id)}&sig=${signLeadId(lead.id)}`;
 
   // Format paragraphs
   const paragraphs = text
@@ -87,7 +99,7 @@ export function renderProfessionalEmailHtml(text: string, lead: Lead, senderName
       // Check if paragraph is the demo link
       if (p.includes('http://') || p.includes('https://')) {
         return `<div style="margin: 24px 0; text-align: center;">
-          <a href="${demoUrl}" target="_blank" style="background: linear-gradient(135deg, #2563EB 0%, #4F46E5 100%); color: #ffffff; padding: 14px 28px; text-decoration: none; border-radius: 12px; font-weight: 700; font-size: 14px; display: inline-block; box-shadow: 0 4px 14px rgba(37,99,235,0.35);">
+          <a href="${escapeHtml(trackedDemoUrl)}" target="_blank" style="background: linear-gradient(135deg, #2563EB 0%, #4F46E5 100%); color: #ffffff; padding: 14px 28px; text-decoration: none; border-radius: 12px; font-weight: 700; font-size: 14px; display: inline-block; box-shadow: 0 4px 14px rgba(37,99,235,0.35);">
             ⚡ Open Interactive Live Demo for ${companyName} &rarr;
           </a>
         </div>`;
@@ -154,17 +166,17 @@ export function renderProfessionalEmailHtml(text: string, lead: Lead, senderName
     <tr>
       <td style="padding: 20px 32px; background-color: #f8fafc; border-top: 1px solid #e5e7eb; font-size: 12px; color: #6b7280; text-align: center;">
         <p style="margin: 0 0 6px 0; font-weight: 600; color: #4b5563;">
-          Sent by ${senderName}
+          Sent by ${safeSenderName}
         </p>
         <p style="margin: 0; font-size: 11px; color: #9ca3af;">
-          <a href="${unsubscribeUrl}" style="color: #9ca3af; text-decoration: underline;">Unsubscribe</a> — one click, no further emails.
+          <a href="${escapeHtml(unsubscribeUrl)}" style="color: #9ca3af; text-decoration: underline;">Unsubscribe</a> — one click, no further emails.
         </p>
       </td>
     </tr>
   </table>
 
   <!-- Open Tracking Pixel -->
-  <img src="${baseUrl}/api/track/open?leadId=${encodeURIComponent(lead.id)}" width="1" height="1" style="display:none;" alt="" />
+  <img src="${escapeHtml(resolvedBaseUrl)}/api/track/open?leadId=${encodeURIComponent(lead.id)}" width="1" height="1" style="display:none;" alt="" />
 </body>
 </html>`;
 }

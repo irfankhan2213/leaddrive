@@ -2,10 +2,21 @@ import { NextResponse } from 'next/server';
 import { requireUser } from '@/lib/api-auth';
 import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { logError } from '@/lib/http';
-import type { SupabaseClient } from '@supabase/supabase-js';
+import { refreshCampaignCounters } from '@/lib/pipeline';
 import type { LeadStatus } from '@/lib/types';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_STATUSES: LeadStatus[] = [
+  'new',
+  'scraped',
+  'qualified',
+  'skipped',
+  'demo_ready',
+  'demo_failed',
+  'outreach_sent',
+  'replied',
+  'converted'
+];
 
 export async function DELETE(req: Request) {
   const auth = await requireUser();
@@ -14,44 +25,108 @@ export async function DELETE(req: Request) {
   const rl = checkRateLimit(req, 'leads_delete', 30, 60_000);
   if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
 
+  let body: {
+    leadIds?: unknown;
+    status?: LeadStatus;
+    campaignId?: string;
+  };
   try {
-    const body = (await req.json()) as {
-      leadIds?: string[];
-      status?: LeadStatus;
-      campaignId?: string;
-    };
+    body = (await req.json()) as typeof body;
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body.' }, { status: 400 });
+  }
 
-    const leadIds = (body.leadIds || []).filter((id) => typeof id === 'string' && id.length < 64);
+  try {
+    if (body.leadIds !== undefined && !Array.isArray(body.leadIds)) {
+      return NextResponse.json({ error: 'leadIds must be an array of UUIDs.' }, { status: 400 });
+    }
+    const rawLeadIds = Array.isArray(body.leadIds) ? body.leadIds : [];
+    if (rawLeadIds.some((id) => typeof id !== 'string' || !UUID_RE.test(id))) {
+      return NextResponse.json({ error: 'All leadIds must be valid UUIDs.' }, { status: 400 });
+    }
+    const leadIds = rawLeadIds as string[];
+
     const status = body.status;
+    if (status !== undefined && !VALID_STATUSES.includes(status)) {
+      return NextResponse.json({ error: 'Invalid status.' }, { status: 400 });
+    }
+
     const campaignId = body.campaignId && UUID_RE.test(body.campaignId) ? body.campaignId : undefined;
 
     if (!leadIds.length && !status && !campaignId) {
       return NextResponse.json({ error: 'leadIds, status, or campaignId required for deletion.' }, { status: 400 });
     }
 
+    let deletedIds: string[] = [];
+
     // All queries run through the user-scoped client: RLS restricts deletes
     // to rows the caller owns.
     if (leadIds.length > 0) {
       await auth.supabase.from('outreach_events').delete().in('lead_id', leadIds);
-      const { error } = await auth.supabase.from('leads').delete().in('id', leadIds);
+      const { data: deletedRows, error } = await auth.supabase
+        .from('leads')
+        .delete()
+        .in('id', leadIds)
+        .select('id');
       if (error) return NextResponse.json({ error: error.message }, { status: 500 });
+      deletedIds = (deletedRows || []).map((row) => row.id);
     } else if (status && campaignId) {
-      const { data: matched } = await auth.supabase
+      const { data: matched, error: matchErr } = await auth.supabase
         .from('leads')
         .select('id')
         .eq('campaign_id', campaignId)
         .eq('status', status);
+      if (matchErr) return NextResponse.json({ error: matchErr.message }, { status: 500 });
       const idsToDelete = (matched || []).map((l) => l.id);
       if (idsToDelete.length > 0) {
         await auth.supabase.from('outreach_events').delete().in('lead_id', idsToDelete);
-        await auth.supabase.from('leads').delete().in('id', idsToDelete);
+        const { data: deletedRows, error: delErr } = await auth.supabase
+          .from('leads')
+          .delete()
+          .in('id', idsToDelete)
+          .select('id');
+        if (delErr) return NextResponse.json({ error: delErr.message }, { status: 500 });
+        deletedIds = (deletedRows || []).map((row) => row.id);
       }
     } else if (campaignId) {
-      const { data: matched } = await auth.supabase.from('leads').select('id').eq('campaign_id', campaignId);
+      const { data: matched, error: matchErr } = await auth.supabase
+        .from('leads')
+        .select('id')
+        .eq('campaign_id', campaignId);
+      if (matchErr) return NextResponse.json({ error: matchErr.message }, { status: 500 });
       const idsToDelete = (matched || []).map((l) => l.id);
       if (idsToDelete.length > 0) {
         await auth.supabase.from('outreach_events').delete().in('lead_id', idsToDelete);
-        await auth.supabase.from('leads').delete().in('id', idsToDelete);
+        const { data: deletedRows, error: delErr } = await auth.supabase
+          .from('leads')
+          .delete()
+          .in('id', idsToDelete)
+          .select('id');
+        if (delErr) return NextResponse.json({ error: delErr.message }, { status: 500 });
+        deletedIds = (deletedRows || []).map((row) => row.id);
+      }
+    } else if (status) {
+      const { data: matched, error: matchErr } = await auth.supabase
+        .from('leads')
+        .select('id, campaign_id')
+        .eq('status', status);
+      if (matchErr) return NextResponse.json({ error: matchErr.message }, { status: 500 });
+      const idsToDelete = (matched || []).map((l) => l.id);
+      const affectedCampaignIds = Array.from(
+        new Set((matched || []).map((l) => l.campaign_id).filter((cid): cid is string => Boolean(cid)))
+      );
+      if (idsToDelete.length > 0) {
+        await auth.supabase.from('outreach_events').delete().in('lead_id', idsToDelete);
+        const { data: deletedRows, error: delErr } = await auth.supabase
+          .from('leads')
+          .delete()
+          .in('id', idsToDelete)
+          .select('id');
+        if (delErr) return NextResponse.json({ error: delErr.message }, { status: 500 });
+        deletedIds = (deletedRows || []).map((row) => row.id);
+      }
+      for (const cid of affectedCampaignIds) {
+        await refreshCampaignCounters(auth.supabase, cid);
       }
     }
 
@@ -61,8 +136,8 @@ export async function DELETE(req: Request) {
 
     return NextResponse.json({
       success: true,
-      deletedCount: leadIds.length,
-      deletedIds: leadIds
+      deletedCount: deletedIds.length,
+      deletedIds
     });
   } catch (err) {
     logError('DELETE /api/leads', err);
@@ -71,24 +146,4 @@ export async function DELETE(req: Request) {
       { status: 500 }
     );
   }
-}
-
-async function refreshCampaignCounters(supabase: SupabaseClient, campaignId: string) {
-  const { data: leads } = await supabase
-    .from('leads')
-    .select('status')
-    .eq('campaign_id', campaignId);
-  const rows = leads || [];
-
-  await supabase
-    .from('campaigns')
-    .update({
-      total_prospects: rows.length,
-      qualified: rows.filter((lead) => ['qualified', 'demo_ready', 'outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
-      demos_generated: rows.filter((lead) => ['demo_ready', 'outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
-      outreach_sent: rows.filter((lead) => ['outreach_sent', 'replied', 'converted'].includes(lead.status)).length,
-      replies: rows.filter((lead) => ['replied', 'converted'].includes(lead.status)).length,
-      conversions: rows.filter((lead) => lead.status === 'converted').length
-    })
-    .eq('id', campaignId);
 }

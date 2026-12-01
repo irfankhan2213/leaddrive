@@ -1,6 +1,6 @@
-import type { CampaignInput, DemoType, LeadSource, OutreachChannel } from '@/lib/types';
-import { fetchWithTimeout } from '@/lib/http';
-import type { AppSettings } from '@/lib/types';
+import type { AppSettings, CampaignInput, DemoType, LeadSource, OutreachChannel } from '@/lib/types';
+import { fetchWithTimeout, withTimeout } from '@/lib/http';
+import { getVertexAIClient } from '@/lib/vertex';
 
 /**
  * Turns a plain-language request ("dentists in the uk, 25 leads, sms")
@@ -51,17 +51,18 @@ export function normalizeParsed(parsed: ParsedCampaignRequest): CampaignInput {
 export async function parseCampaignRequest(
   request: string,
   settings: AppSettings,
-  limitOverride?: number
+  limitOverride?: number,
+  learnedGuidance?: string
 ): Promise<ParsedCampaignRequest> {
   const heuristic = parseHeuristically(request, limitOverride);
+  if (!request.trim()) return heuristic;
 
-  const apiKey = settings.aiApiKey || process.env.GEMINI_API_KEY;
-  const model = settings.aiModel || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-  if (!apiKey || !request.trim()) return heuristic;
+  const guidanceSection = learnedGuidance?.trim()
+    ? `\nLearned performance guidance (use only as a gentle tie-breaker when the request is broad or omits details — never override an explicit niche or location from the user):\n${learnedGuidance.trim()}\n`
+    : '';
 
-  try {
-    const prompt = `Parse this campaign request from a non-technical user into JSON. Request: "${request.slice(0, 400)}"
-
+  const prompt = `Parse this campaign request from a non-technical user into JSON. Request: "${request.slice(0, 400)}"
+${guidanceSection}
 Return ONLY JSON:
 {"audience":"<who to contact, 2-6 words, e.g. 'dentists' or 'B2B SaaS startups'>","locations":"<comma-separated city/region names, empty if none>","channel":"email|sms|multi|linkedin","limit":<number 1-100>,"source":"google_maps|instagram|url_list|csv"}
 
@@ -72,22 +73,10 @@ Rules:
 - limit: only if mentioned. Default 25.
 - source: instagram only if Instagram mentioned; csv/url_list only if data pasted (it won't be here). Default google_maps.`;
 
-    const res = await fetchWithTimeout(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
-        })
-      },
-      15_000
-    );
+  try {
+    const text = await callCampaignParserModel(prompt, settings);
+    if (!text) return heuristic;
 
-    if (!res.ok) return heuristic;
-    const payload = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
-    const text = payload.candidates?.[0]?.content?.parts?.[0]?.text || '';
     const start = text.indexOf('{');
     const end = text.lastIndexOf('}');
     if (start === -1 || end <= start) return heuristic;
@@ -111,6 +100,72 @@ Rules:
   } catch {
     return heuristic;
   }
+}
+
+async function callCampaignParserModel(prompt: string, settings: AppSettings): Promise<string | null> {
+  const provider = settings.aiProvider || 'gemini';
+
+  if (provider === 'vertex') {
+    const model = settings.aiModel || settings.vertexModel || process.env.VERTEX_AI_MODEL || 'gemini-2.5-flash';
+    const vertex = getVertexAIClient({
+      projectId: settings.gcpProjectId || undefined,
+      location: settings.gcpLocation || undefined,
+      model
+    });
+    const generativeModel = vertex.getGenerativeModel({
+      model,
+      generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+    });
+    const result = await withTimeout(generativeModel.generateContent(prompt), 15_000, 'parse-campaign-request');
+    return result.response.candidates?.[0]?.content?.parts?.[0]?.text || null;
+  }
+
+  if (provider === 'anthropic') {
+    const apiKey = settings.aiApiKey || process.env.ANTHROPIC_API_KEY;
+    if (!apiKey) return null;
+    const model = settings.aiModel || process.env.ANTHROPIC_MODEL || 'claude-3-5-haiku-20241022';
+    const res = await fetchWithTimeout(
+      'https://api.anthropic.com/v1/messages',
+      {
+        method: 'POST',
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 400,
+          temperature: 0.1,
+          messages: [{ role: 'user', content: prompt }]
+        })
+      },
+      15_000
+    );
+    if (!res.ok) return null;
+    const payload = (await res.json()) as { content?: Array<{ text?: string }> };
+    return payload.content?.[0]?.text || null;
+  }
+
+  // Default: Gemini REST API
+  const apiKey = settings.aiApiKey || process.env.GEMINI_API_KEY;
+  if (!apiKey) return null;
+  const model = settings.aiModel || process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const res = await fetchWithTimeout(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        generationConfig: { temperature: 0.1, responseMimeType: 'application/json' }
+      })
+    },
+    15_000
+  );
+  if (!res.ok) return null;
+  const payload = (await res.json()) as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
+  return payload.candidates?.[0]?.content?.parts?.[0]?.text || null;
 }
 
 function isChannel(v: unknown): v is OutreachChannel {

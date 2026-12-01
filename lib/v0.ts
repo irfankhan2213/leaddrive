@@ -39,6 +39,57 @@ export function getV0ApiKeyPool(customKey?: string, settings?: AppSettings): str
   return cleanKeys;
 }
 
+const TOTAL_V0_BUDGET_MS = 130_000;
+const MAX_PENDING_POLLS = 3;
+const PENDING_POLL_INTERVAL_MS = 2_500;
+
+function extractDemoUrl(chat?: V0ChatResponse | null): string | undefined {
+  if (!chat) return undefined;
+  return chat.latestVersion?.demoUrl || chat.demo || chat.webUrl || chat.url;
+}
+
+async function pollV0Chat(
+  chatId: string,
+  apiKey: string,
+  deadline: number
+): Promise<V0ChatResponse | null> {
+  let latest: V0ChatResponse | null = null;
+  for (let attempt = 0; attempt < MAX_PENDING_POLLS; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 1_500) break;
+
+    const waitMs = Math.min(PENDING_POLL_INTERVAL_MS, Math.max(0, remaining - 1_500));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
+    const reqRemaining = deadline - Date.now();
+    if (reqRemaining <= 1_000) break;
+
+    try {
+      const pollRes = await fetchWithTimeout(
+        `https://api.v0.dev/v1/chats/${encodeURIComponent(chatId)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${apiKey}` }
+        },
+        Math.min(15_000, reqRemaining)
+      );
+      if (!pollRes.ok) break;
+      latest = (await pollRes.json()) as V0ChatResponse;
+      if (extractDemoUrl(latest)) {
+        return latest;
+      }
+      if (latest.latestVersion?.status && latest.latestVersion.status !== 'pending') {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+  return latest;
+}
+
 /**
  * Creates a v0 live demo with automatic multi-key failover and syntax-safe prompt compilation.
  */
@@ -61,75 +112,97 @@ export async function createV0Demo(
 
   const quality: DemoQuality = qualityOverride || lead.demo_quality || 'low';
   const modelIds = getV0ModelCandidates(quality, customV0Model || process.env.V0_MODEL);
-  const primaryPrompt = compactV0Prompt(lead, quality);
+  const primaryPrompt = compactV0Prompt(lead, quality, settings);
+  const deadline = Date.now() + TOTAL_V0_BUDGET_MS;
 
   let lastError = '';
   let chat: V0ChatResponse | null = null;
   let keyAttempt = 0;
+  const authFailedKeys = new Set<string>();
 
-  // 1. Primary Loop: Shift across available API keys in the failover pool
+  // 1. Primary Loop: Shift across available API keys within total wall-clock budget
   for (const apiKey of keyPool) {
+    if (deadline - Date.now() <= 2_000) break;
     keyAttempt++;
     const maskedKey = `${apiKey.slice(0, 7)}...${apiKey.slice(-6)}`;
 
     for (const modelId of modelIds) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 2_000) break;
+
       try {
-        const chatRes = await fetchWithTimeout('https://api.v0.dev/v1/chats', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            'Content-Type': 'application/json'
+        const chatRes = await fetchWithTimeout(
+          'https://api.v0.dev/v1/chats',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              system: getSystemInstruction(quality, settings),
+              message: primaryPrompt,
+              chatPrivacy: 'unlisted',
+              responseMode: 'sync',
+              modelConfiguration: {
+                modelId,
+                imageGenerations: false,
+                thinking: false
+              }
+            })
           },
-          body: JSON.stringify({
-            system: getSystemInstruction(quality),
-            message: primaryPrompt,
-            chatPrivacy: 'unlisted',
-            responseMode: 'sync',
-            modelConfiguration: {
-              modelId,
-              imageGenerations: false,
-              thinking: false
-            }
-          })
-        }, 150_000);
+          Math.min(90_000, remainingMs)
+        );
 
         if (chatRes.ok) {
           const resJson = (await chatRes.json()) as V0ChatResponse;
-          const demoUrl = resJson.latestVersion?.demoUrl || resJson.demo || resJson.webUrl || resJson.url;
-          if (demoUrl) {
+          if (extractDemoUrl(resJson)) {
             chat = resJson;
             break;
           }
+
+          if (resJson.id && resJson.latestVersion?.status === 'pending') {
+            const polled = await pollV0Chat(resJson.id, apiKey, deadline);
+            chat = polled || resJson;
+            break;
+          }
+
+          lastError = `Key #${keyAttempt} [${maskedKey}] (${modelId}) -> ${chatRes.status}: Missing demo URL in response.`;
+          continue;
         }
 
-        const errText = await chatRes.text();
+        const errText = await chatRes.text().catch(() => '');
         lastError = `Key #${keyAttempt} [${maskedKey}] (${modelId}) -> ${chatRes.status}: ${errText.slice(0, 160)}`;
 
-        // If key is unauthorized, depleted, or rate-limited, move immediately to next key
+        // If key is unauthorized, depleted, or rate-limited, skip remaining models immediately
         if ([401, 402, 429].includes(chatRes.status)) {
-          break; // break model loop, advance to next key in pool
+          authFailedKeys.add(apiKey);
+          break;
         }
       } catch (err) {
         lastError = `Key #${keyAttempt} Network error: ${err instanceof Error ? err.message : String(err)}`;
       }
     }
 
-    if (chat) break; // Succeeded!
+    if (chat) break;
   }
 
-  // 2. Syntax-Safe Fallback Pass: If standard prompt failed, retry with simplified syntax-safe prompt
-  if (!chat && keyPool.length > 0) {
-    const fallbackPrompt = getSyntaxSafePrompt(lead);
-    for (const apiKey of keyPool) {
-      try {
-        const chatRes = await fetchWithTimeout('https://api.v0.dev/v1/chats', {
+  // 2. Syntax-Safe Fallback Pass: Run once on the first non-auth-failed key within budget
+  const fallbackKey = keyPool.find((key) => !authFailedKeys.has(key));
+  const remainingForFallback = deadline - Date.now();
+  if (!chat && fallbackKey && remainingForFallback > 3_000) {
+    const fallbackPrompt = getSyntaxSafePrompt(lead, settings);
+    try {
+      const chatRes = await fetchWithTimeout(
+        'https://api.v0.dev/v1/chats',
+        {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${apiKey}`,
+            Authorization: `Bearer ${fallbackKey}`,
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            system: getSystemInstruction('low'),
+            system: getSystemInstruction('low', settings),
             message: fallbackPrompt,
             chatPrivacy: 'unlisted',
             responseMode: 'sync',
@@ -139,19 +212,24 @@ export async function createV0Demo(
               thinking: false
             }
           })
-        }, 150_000);
+        },
+        Math.min(60_000, remainingForFallback)
+      );
 
-        if (chatRes.ok) {
-          const resJson = (await chatRes.json()) as V0ChatResponse;
-          const demoUrl = resJson.latestVersion?.demoUrl || resJson.demo || resJson.webUrl || resJson.url;
-          if (demoUrl) {
-            chat = resJson;
-            break;
-          }
+      if (chatRes.ok) {
+        const resJson = (await chatRes.json()) as V0ChatResponse;
+        if (extractDemoUrl(resJson)) {
+          chat = resJson;
+        } else if (resJson.id && resJson.latestVersion?.status === 'pending') {
+          const polled = await pollV0Chat(resJson.id, fallbackKey, deadline);
+          chat = polled || resJson;
         }
-      } catch {
-        // Continue fallback attempts
+      } else {
+        const errText = await chatRes.text().catch(() => '');
+        lastError = lastError || `Fallback (${chatRes.status}): ${errText.slice(0, 160)}`;
       }
+    } catch (err) {
+      lastError = lastError || `Fallback error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -164,7 +242,7 @@ export async function createV0Demo(
   }
 
   const versionId = chat.latestVersion?.id;
-  const publicDemoUrl = chat.latestVersion?.demoUrl || chat.demo || chat.webUrl || chat.url;
+  const publicDemoUrl = extractDemoUrl(chat);
 
   if (!publicDemoUrl) {
     return {
@@ -187,7 +265,14 @@ export async function createV0Demo(
   };
 }
 
-function getSystemInstruction(quality: DemoQuality): string {
+function getSystemInstruction(quality: DemoQuality, settings?: AppSettings): string {
+  const brandGuidance = settings?.brandName?.trim()
+    ? `\n- Prepared by agency brand "${settings.brandName.trim()}" — match their positioning subtly where appropriate without overshadowing the prospect's business.`
+    : '';
+  const customGuidance = settings?.customInstructions?.trim()
+    ? `\n- Additional studio instructions: ${settings.customInstructions.trim()}`
+    : '';
+
   if (quality === 'high') {
     return `You are v0 by Vercel. Generate an ultra-luxurious, award-winning, state-of-the-art flagship web application and high-converting landing page component in React + Next.js + Tailwind CSS.
 
@@ -197,7 +282,7 @@ CRITICAL SYNTAX & COMPILER INSTRUCTIONS:
 - All JavaScript code must be valid and properly enclosed in standard hooks (useState, useEffect, useMemo) or handler functions.
 - Import standard icons from 'lucide-react'.
 - Provide rich interactive elements with React state (cost/quote calculator slider, appointment booking drawer, tabbed capability matrix, customer review badges).
-- Export default single component.`;
+- Export default single component.${brandGuidance}${customGuidance}`;
   }
 
   return `You are v0 by Vercel. Generate a clean, polished, responsive React + Next.js + Tailwind CSS landing page component for a real business.
@@ -205,7 +290,7 @@ CRITICAL SYNTAX & COMPILER INSTRUCTIONS:
 REALISM RULES (critical):
 - Write specific, realistic copy for this exact business type — real service names, believable prices, local touches. ZERO lorem ipsum, zero "Your text here", zero generic "We are the best" filler.
 - No placeholder images. Use tasteful gradient blocks, initials avatars, and Lucide icons instead.
-- The page must look like a real small-business site a owner would recognize as their own upgraded.
+- The page must look like a real small-business site a owner would recognize as their own upgraded.${brandGuidance}${customGuidance}
 
 STRUCTURE:
 1. Sticky nav: business name, 3-4 anchor links, phone number button, high-contrast "Book Now" CTA.
@@ -232,20 +317,24 @@ function getV0ModelCandidates(quality: DemoQuality, configured?: string) {
   return [...new Set(candidates.filter(Boolean))];
 }
 
-function compactV0Prompt(lead: Lead, quality: DemoQuality): string {
+function compactV0Prompt(lead: Lead, quality: DemoQuality, settings?: AppSettings): string {
   const maxChars = quality === 'high' ? 4500 : Number(process.env.V0_MAX_PROMPT_CHARS || 3400);
-  const fullPrompt = buildDemoPrompt(lead, quality);
+  const fullPrompt = buildDemoPrompt(lead, quality, settings);
 
   const cleanWeakness = (lead.weakness || '').replace(/['";]/g, ' ').trim();
   const cleanCompany = (lead.company_name || '').replace(/['";]/g, ' ').trim();
   const cleanNiche = (lead.niche || 'local services').replace(/['";]/g, ' ').trim();
+  const brandDirective = settings?.brandName?.trim() ? `\n- Prepared by: ${settings.brandName.trim()}` : '';
+  const customDirective = settings?.customInstructions?.trim()
+    ? `\n- Custom instructions: ${settings.customInstructions.trim()}`
+    : '';
 
   const compact = `${fullPrompt}
 
 v0 Directive (${quality === 'high' ? 'Ultra High-End Mode' : 'Standard Fast Mode'}):
 - Business: "${cleanCompany}" — a ${cleanNiche} business in ${lead.city || 'their city'}.
 - Conversion gap being fixed: "${cleanWeakness}".
-- Services + prices must be realistic for a ${cleanNiche} business in ${lead.city || 'that market'} (research-typical ranges, no $1 or $99,999 nonsense).
+- Services + prices must be realistic for a ${cleanNiche} business in ${lead.city || 'that market'} (research-typical ranges, no $1 or $99,999 nonsense).${brandDirective}${customDirective}
 - Modern Tailwind CSS styling, zero placeholder text, zero placeholder images.
 - Full interactive self-contained component with Lucide icons.
 - Strict TSX syntax: No stray semicolons in JSX tags or style objects.`;
@@ -253,15 +342,18 @@ v0 Directive (${quality === 'high' ? 'Ultra High-End Mode' : 'Standard Fast Mode
   return compact.length > maxChars ? `${compact.slice(0, maxChars)}\n\nBuild the full site now.` : compact;
 }
 
-function getSyntaxSafePrompt(lead: Lead): string {
+function getSyntaxSafePrompt(lead: Lead, settings?: AppSettings): string {
   const cleanCompany = (lead.company_name || 'Business').replace(/['";]/g, ' ').trim();
   const cleanCity = (lead.city || 'Local Area').replace(/['";]/g, ' ').trim();
   const cleanNiche = (lead.niche || 'Professional Services').replace(/['";]/g, ' ').trim();
   const cleanWeakness = (lead.weakness || 'Missing streamlined mobile booking path').replace(/['";]/g, ' ').trim();
+  const brandLine = settings?.brandName?.trim() ? `\nPrepared by: ${settings.brandName.trim()}.` : '';
+  const customLine = settings?.customInstructions?.trim() ? `\nCustom instructions: ${settings.customInstructions.trim()}` : '';
 
   return `Build a clean, high-converting React + Tailwind CSS landing page for "${cleanCompany}" in ${cleanCity}.
 Niche: ${cleanNiche}.
-Conversion gap to solve: "${cleanWeakness}".
+Phone: ${lead.phone || 'Available online'}. Address: ${lead.address || cleanCity}. Rating: ${typeof lead.rating === 'number' ? `${lead.rating}/5 (${lead.reviews_count || 0} reviews)` : 'Not listed'}.
+Conversion gap to solve: "${cleanWeakness}".${brandLine}${customLine}
 
 RULES:
 - Clean, 100% valid TypeScript/React JSX syntax.

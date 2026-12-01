@@ -63,3 +63,14 @@ export function logError(context: string, err: unknown, meta?: Record<string, un
 export function logWarn(context: string, message: string, meta?: Record<string, unknown>) {
   console.warn(JSON.stringify({ level: 'warn', context, message, ...meta, ts: new Date().toISOString() }));
 }
+
+/**
+ * Resolves the canonical public base URL for links and tracking callbacks,
+ * preferring a non-localhost `APP_BASE_URL` over the incoming request origin.
+ */
+export function getBaseUrl(req: Request): string {
+  const requestOrigin = new URL(req.url).origin;
+  const configured = process.env.APP_BASE_URL?.trim();
+  if (!configured || configured.includes('localhost')) return requestOrigin;
+  return configured.replace(/\/+$/, '');
+}

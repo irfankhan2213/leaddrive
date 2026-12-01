@@ -3,7 +3,7 @@ import { requireUser } from '@/lib/api-auth';
 import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { getUserSettings } from '@/lib/settings';
 import { runCampaign } from '@/lib/campaign-runner';
-import { logError } from '@/lib/http';
+import { getBaseUrl, logError } from '@/lib/http';
 import type { CampaignInput } from '@/lib/types';
 
 export const maxDuration = 300;
@@ -112,11 +112,4 @@ function normalizeCampaignInput(body: Partial<CampaignInput>): CampaignInput {
     demoLimit: body.demoLimit === undefined ? undefined : Math.min(Math.max(Number(body.demoLimit), 0), 25),
     demoMinScore: body.demoMinScore === undefined ? undefined : Math.min(Math.max(Number(body.demoMinScore), 0), 100)
   };
-}
-
-function getBaseUrl(req: Request) {
-  const requestOrigin = new URL(req.url).origin;
-  const configured = process.env.APP_BASE_URL;
-  if (!configured || configured.includes('localhost')) return requestOrigin;
-  return configured;
 }

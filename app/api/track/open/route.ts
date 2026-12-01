@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabase';
-import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
+import { checkRateLimit } from '@/lib/rate-limit';
 import { logError } from '@/lib/http';
 
 const pixel = Buffer.from(
@@ -31,21 +31,26 @@ export async function GET(req: Request) {
       // duplicates are silently ignored.
       // Upsert + ignoreDuplicates = at most one opened event per lead/day
       // (dedupe index targets lead_id,event_type,event_day).
-      const { error } = await supabase.from('outreach_events').upsert(
-        {
-          lead_id: leadId,
-          event_type: 'opened',
-          event_data: {}
-        },
-        { onConflict: 'lead_id,event_type,event_day', ignoreDuplicates: true }
-      );
+      const { data, error } = await supabase
+        .from('outreach_events')
+        .upsert(
+          {
+            lead_id: leadId,
+            event_type: 'opened',
+            event_data: {}
+          },
+          { onConflict: 'lead_id,event_type,event_day', ignoreDuplicates: true }
+        )
+        .select('id');
 
       if (error && error.code !== '23505') {
         // Unique violations are expected for repeat opens; anything else is real.
         logError('track/open:event-insert', error, { leadId });
       }
 
-      await incrementLeadCounter(supabase, leadId, 'opens');
+      if (Array.isArray(data) && data.length > 0) {
+        await incrementLeadCounter(supabase, leadId, 'opens');
+      }
 
       import('@/lib/bigquery').then(({ streamEventToBigQuery }) => {
         streamEventToBigQuery({

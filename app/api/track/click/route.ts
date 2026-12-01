@@ -21,20 +21,25 @@ export async function GET(req: Request) {
     if (supabase) {
       // Deduplicated by outreach_events_daily_dedupe_idx (one per lead/day).
       // Upsert + ignoreDuplicates = at most one clicked event per lead/day.
-      const { error } = await supabase.from('outreach_events').upsert(
-        {
-          lead_id: leadId,
-          event_type: 'clicked',
-          event_data: { target: safeTarget }
-        },
-        { onConflict: 'lead_id,event_type,event_day', ignoreDuplicates: true }
-      );
+      const { data, error } = await supabase
+        .from('outreach_events')
+        .upsert(
+          {
+            lead_id: leadId,
+            event_type: 'clicked',
+            event_data: { target: safeTarget }
+          },
+          { onConflict: 'lead_id,event_type,event_day', ignoreDuplicates: true }
+        )
+        .select('id');
 
       if (error && error.code !== '23505') {
         logError('track/click:event-insert', error, { leadId });
       }
 
-      await incrementLeadCounter(supabase, leadId, 'clicks');
+      if (Array.isArray(data) && data.length > 0) {
+        await incrementLeadCounter(supabase, leadId, 'clicks');
+      }
 
       import('@/lib/bigquery').then(({ streamEventToBigQuery }) => {
         streamEventToBigQuery({

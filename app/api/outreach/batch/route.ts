@@ -1,10 +1,11 @@
 import { NextResponse } from 'next/server';
 import { requireUser } from '@/lib/api-auth';
 import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
+import { refreshCampaignCounters } from '@/lib/pipeline';
 import { buildSmsOutreach, sendTwilioSms } from '@/lib/sms';
 import { sendResendEmail } from '@/lib/email';
 import { getUserSettings } from '@/lib/settings';
-import { logError } from '@/lib/http';
+import { getBaseUrl, logError } from '@/lib/http';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Lead, OutreachChannel } from '@/lib/types';
 
@@ -46,7 +47,8 @@ export async function POST(req: Request) {
   const sendable = leads.filter((l) => !l.suppressed);
 
   const settings = await getUserSettings(auth.user.id);
-  const baseUrl = process.env.APP_BASE_URL || 'http://localhost:3000';
+  const baseUrl = getBaseUrl(req);
+  const updatedCampaignIds = new Set<string>();
 
   let sentCount = 0;
   let failedCount = 0;
@@ -59,7 +61,7 @@ export async function POST(req: Request) {
   }> = [];
 
   for (const lead of sendable) {
-    const demoUrl = lead.demo_url && /^https?:\/\//.test(lead.demo_url) ? lead.demo_url : `${baseUrl}/demo/${lead.id}`;
+    const demoUrl = lead.demo_url && /^https?:\/\//i.test(lead.demo_url) ? lead.demo_url : `${baseUrl}/demo/${lead.id}`;
     let emailSent = false;
     let smsSent = false;
     let errorMsg = '';
@@ -80,7 +82,8 @@ export async function POST(req: Request) {
         subject,
         bodyText,
         lead: { ...lead, demo_url: demoUrl },
-        settings
+        settings,
+        baseUrl
       });
 
       if (res.success) {
@@ -113,6 +116,9 @@ export async function POST(req: Request) {
     if (emailSent || smsSent) {
       sentCount += 1;
       await auth.supabase.from('leads').update({ status: 'outreach_sent' }).eq('id', lead.id);
+      if (lead.campaign_id) {
+        updatedCampaignIds.add(lead.campaign_id);
+      }
 
       if (settings.bigqueryEnabled !== false) {
         import('@/lib/bigquery')
@@ -150,6 +156,10 @@ export async function POST(req: Request) {
   for (const id of notFound) {
     dispatchResults.push({ leadId: id, company: 'Unknown', error: 'Lead not found.' });
     failedCount += 1;
+  }
+
+  for (const campaignId of updatedCampaignIds) {
+    await refreshCampaignCounters(auth.supabase, campaignId);
   }
 
   return NextResponse.json({
