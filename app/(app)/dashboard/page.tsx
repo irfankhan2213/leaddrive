@@ -3,11 +3,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpRight,
+  BadgeCheck,
   Bot,
   Brain,
   Check,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   Flame,
   FolderKanban,
@@ -15,9 +17,11 @@ import {
   Kanban,
   Loader2,
   Mail,
+  MessageCircle,
   MessageSquare,
   Monitor,
   MousePointerClick,
+  Pencil,
   Phone,
   Play,
   RefreshCw,
@@ -33,6 +37,7 @@ import {
   Trash2,
   Users,
   Wand2,
+  X,
   XCircle,
   Zap
 } from 'lucide-react';
@@ -47,7 +52,7 @@ import { MetricCard } from '@/components/metric-card';
 import { CampaignChart } from '@/components/campaign-chart';
 import { ActivityFeed } from '@/components/activity-feed';
 import { SourceTable } from '@/components/source-table';
-import { CampaignComposer } from '@/components/campaign-composer';
+import { CampaignComposer, type StructuredCampaignPayload } from '@/components/campaign-composer';
 import { CampaignLivePanel } from '@/components/campaign-live-panel';
 import { SettingsView } from '@/components/settings-view';
 import { HelpView } from '@/components/help-view';
@@ -78,6 +83,13 @@ export default function Home() {
   const [batchDemoLoading, setBatchDemoLoading] = useState(false);
   const [batchOutreachLoading, setBatchOutreachLoading] = useState(false);
   const [ratingLeadId, setRatingLeadId] = useState<string | null>(null);
+  const [updatingStatusLeadId, setUpdatingStatusLeadId] = useState<string | null>(null);
+  const [editingEmail, setEditingEmail] = useState(false);
+  const [emailDraft, setEmailDraft] = useState('');
+  const [savingEmail, setSavingEmail] = useState(false);
+  const [outreachSubjectDraft, setOutreachSubjectDraft] = useState('');
+  const [outreachBodyDraft, setOutreachBodyDraft] = useState('');
+  const [sendingSingleOutreach, setSendingSingleOutreach] = useState(false);
   const [modelRefreshTrigger, setModelRefreshTrigger] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set());
@@ -177,6 +189,13 @@ export default function Home() {
     [leads, selectedId]
   );
 
+  useEffect(() => {
+    setEditingEmail(false);
+    setEmailDraft(selectedLead?.email || '');
+    setOutreachSubjectDraft(selectedLead?.outreach_subject || '');
+    setOutreachBodyDraft(selectedLead?.outreach_body || '');
+  }, [selectedLead?.id, selectedLead?.email, selectedLead?.outreach_subject, selectedLead?.outreach_body]);
+
   const selectedDemoLead = useMemo(
     () => leads.find((lead) => lead.id === selectedDemoLeadId) || leads.find((l) => l.demo_url) || leads[0],
     [leads, selectedDemoLeadId]
@@ -221,6 +240,30 @@ export default function Home() {
     setLiveRequest(request);
     setLiveLimit(limit);
     setLiveOpen(true);
+  }
+
+  async function handleStartStructured(payload: StructuredCampaignPayload) {
+    const res = await fetch('/api/campaigns', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source: payload.source,
+        sourcePayload: payload.sourcePayload,
+        audience:
+          payload.audience ||
+          (payload.source === 'csv' ? 'Imported CSV prospects' : 'Target website prospects'),
+        locations: payload.locations || '',
+        limit: payload.limit,
+        demoType: 'website',
+        channel: 'email'
+      })
+    });
+    const data = (await res.json()) as { campaign?: Campaign; leads?: Lead[]; error?: string };
+    if (!res.ok || !data.campaign || !data.leads) {
+      throw new Error(data.error || 'Failed to create campaign.');
+    }
+    setComposerOpen(false);
+    handleCampaignDone(data.campaign, data.leads);
   }
 
   function handleCampaignDone(newCampaign: Campaign, newLeads: Lead[]) {
@@ -457,17 +500,195 @@ export default function Home() {
     }
   }
 
-  // Single Lead Outreach Dispatch (Email / SMS)
-  async function handleSendOutreach(targetLead: Lead, channel: OutreachChannel) {
-    setNotice(null);
+  // Save Inline Email Edit
+  async function handleSaveLeadEmail(targetLead: Lead) {
+    const trimmed = emailDraft.trim();
+    if (trimmed && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+      setNotice({ type: 'error', text: 'Please enter a valid email address.' });
+      return;
+    }
+
+    setSavingEmail(true);
     try {
+      const res = await fetch(`/api/leads/${targetLead.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: trimmed })
+      });
+      const data = (await res.json()) as { lead?: Lead; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to update email.');
+
+      updateCurrentLeads((prev) =>
+        prev.map((l) =>
+          l.id === targetLead.id
+            ? { ...l, ...(data.lead || {}), email: data.lead?.email ?? (trimmed || undefined) }
+            : l
+        )
+      );
+      setEditingEmail(false);
+      setNotice({
+        type: 'success',
+        text: trimmed
+          ? `Updated email for ${targetLead.company_name} to ${trimmed}.`
+          : `Cleared email for ${targetLead.company_name}.`
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update email.'
+      });
+    } finally {
+      setSavingEmail(false);
+    }
+  }
+
+  // 1-Click Mark Replied / Mark Converted
+  async function handleUpdateLeadStatus(targetLead: Lead, nextStatus: 'replied' | 'converted') {
+    setUpdatingStatusLeadId(targetLead.id);
+    try {
+      const res = await fetch(`/api/leads/${targetLead.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus })
+      });
+      const data = (await res.json()) as { lead?: Lead; error?: string };
+      if (!res.ok) throw new Error(data.error || 'Failed to update lead status.');
+
+      updateCurrentLeads((prev) =>
+        prev.map((l) =>
+          l.id === targetLead.id
+            ? { ...l, ...(data.lead || {}), status: data.lead?.status ?? nextStatus }
+            : l
+        )
+      );
+      setModelRefreshTrigger((n) => n + 1);
+      setNotice({
+        type: 'success',
+        text: `Marked ${targetLead.company_name} as ${nextStatus.toUpperCase()} — self-learning model updated.`
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Failed to update lead status.'
+      });
+    } finally {
+      setUpdatingStatusLeadId(null);
+    }
+  }
+
+  // Export Filtered Leads to CSV
+  function handleExportCsv() {
+    if (filteredLeads.length === 0) {
+      setNotice({ type: 'info', text: 'No leads to export for the current view.' });
+      return;
+    }
+
+    const escapeCsv = (val: unknown): string => {
+      const str = val === null || val === undefined ? '' : String(val);
+      if (/[",\r\n]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    };
+
+    const headers = [
+      'company_name',
+      'contact_name',
+      'email',
+      'phone',
+      'city',
+      'niche',
+      'source',
+      'status',
+      'hot_rating',
+      'fit_score',
+      'model_score',
+      'website_url',
+      'demo_url',
+      'weakness',
+      'matched_keyword',
+      'opens',
+      'clicks',
+      'replies'
+    ];
+
+    const lines = [
+      headers.join(','),
+      ...filteredLeads.map((l) =>
+        [
+          l.company_name,
+          l.contact_name,
+          l.email,
+          l.phone,
+          l.city,
+          l.niche,
+          l.source,
+          l.status,
+          l.hot_rating,
+          l.fit_score,
+          l.model_score,
+          l.website_url,
+          l.demo_url,
+          l.weakness,
+          l.matched_keyword,
+          l.opens,
+          l.clicks,
+          l.replies
+        ]
+          .map(escapeCsv)
+          .join(',')
+      )
+    ];
+
+    const csvContent = lines.join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    const slug = (campaign.name || 'leaddrive-leads')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'leads';
+    link.href = url;
+    link.download = `${slug}-leads.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setNotice({
+      type: 'success',
+      text: `Exported ${filteredLeads.length} lead${filteredLeads.length === 1 ? '' : 's'} to CSV.`
+    });
+  }
+
+  // Single Lead Outreach Dispatch (Email / SMS)
+  async function handleSendOutreach(
+    targetLead: Lead,
+    channel: OutreachChannel,
+    overrides?: { subject?: string; customMessage?: string }
+  ) {
+    setNotice(null);
+    setSendingSingleOutreach(true);
+    try {
+      const payload: {
+        leadId: string;
+        channel: OutreachChannel;
+        subject?: string;
+        customMessage?: string;
+      } = {
+        leadId: targetLead.id,
+        channel
+      };
+      if (overrides?.subject !== undefined && overrides.subject.trim()) {
+        payload.subject = overrides.subject.trim();
+      }
+      if (overrides?.customMessage !== undefined && overrides.customMessage.trim()) {
+        payload.customMessage = overrides.customMessage.trim();
+      }
+
       const res = await fetch('/api/outreach', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          leadId: targetLead.id,
-          channel
-        })
+        body: JSON.stringify(payload)
       });
       const data = (await res.json()) as {
         email?: { sent: boolean; messageId?: string; error?: string };
@@ -480,7 +701,16 @@ export default function Home() {
 
       if (data.overallSuccess) {
         updateCurrentLeads((prev) =>
-          prev.map((l) => (l.id === targetLead.id ? { ...l, status: 'outreach_sent' as const } : l))
+          prev.map((l) =>
+            l.id === targetLead.id
+              ? {
+                  ...l,
+                  status: 'outreach_sent' as const,
+                  outreach_subject: payload.subject || l.outreach_subject,
+                  outreach_body: payload.customMessage || l.outreach_body
+                }
+              : l
+          )
         );
         setNotice({
           type: 'success',
@@ -492,6 +722,8 @@ export default function Home() {
       }
     } catch (err) {
       setNotice({ type: 'error', text: err instanceof Error ? err.message : 'Outreach failed.' });
+    } finally {
+      setSendingSingleOutreach(false);
     }
   }
 
@@ -884,7 +1116,17 @@ export default function Home() {
                   />
                   <h3 className="text-base font-extrabold text-gray-900">Target Accounts ({filteredLeads.length})</h3>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap justify-end">
+                  <button
+                    type="button"
+                    onClick={handleExportCsv}
+                    disabled={filteredLeads.length === 0}
+                    className="text-[10px] font-bold text-gray-700 bg-gray-50 hover:bg-gray-100 px-2 py-0.5 rounded border border-gray-200 transition-colors inline-flex items-center gap-1 disabled:opacity-40"
+                    title="Export filtered leads as CSV"
+                  >
+                    <Download className="w-3 h-3" />
+                    <span>Export CSV</span>
+                  </button>
                   {computedMetrics.skippedCount > 0 && (
                     <button
                       onClick={handleClearSkippedLeads}
@@ -1136,19 +1378,104 @@ export default function Home() {
                         </div>
                       </div>
                     )}
+
+                    {/* 1-Click Outcome Tracking (Mark Replied / Mark Converted) */}
+                    <div className="pt-2 border-t border-indigo-100/80 flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-gray-600">Outcome Status:</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateLeadStatus(selectedLead, 'replied')}
+                          disabled={updatingStatusLeadId === selectedLead.id || selectedLead.status === 'replied'}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border transition-all disabled:opacity-50 ${
+                            selectedLead.status === 'replied'
+                              ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                              : 'bg-white text-blue-700 border-blue-200 hover:bg-blue-50'
+                          }`}
+                        >
+                          <MessageCircle className="w-3.5 h-3.5" />
+                          <span>{selectedLead.status === 'replied' ? 'Replied' : 'Mark Replied'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateLeadStatus(selectedLead, 'converted')}
+                          disabled={updatingStatusLeadId === selectedLead.id || selectedLead.status === 'converted'}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-extrabold flex items-center gap-1.5 border transition-all disabled:opacity-50 ${
+                            selectedLead.status === 'converted'
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                              : 'bg-white text-emerald-700 border-emerald-200 hover:bg-emerald-50'
+                          }`}
+                        >
+                          <BadgeCheck className="w-3.5 h-3.5" />
+                          <span>{selectedLead.status === 'converted' ? 'Converted' : 'Mark Converted'}</span>
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Contact Info Card */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="p-3 rounded-xl bg-gray-50 border border-gray-100 flex items-center gap-3">
-                      <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center flex-shrink-0">
+                    <div className="p-3 rounded-xl bg-gray-50 border border-gray-100 flex items-start gap-3">
+                      <div className="w-8 h-8 rounded-xl bg-blue-100 text-blue-600 flex items-center justify-center flex-shrink-0 mt-0.5">
                         <Mail className="w-4 h-4" />
                       </div>
-                      <div className="min-w-0">
-                        <div className="text-[10px] font-bold text-gray-400 uppercase">Email Address</div>
-                        <div className="text-xs font-extrabold text-gray-900 truncate">
-                          {selectedLead.email || 'No email found'}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <div className="text-[10px] font-bold text-gray-400 uppercase">Email Address</div>
+                          {!editingEmail && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEmailDraft(selectedLead.email || '');
+                                setEditingEmail(true);
+                              }}
+                              className="text-[10px] font-bold text-blue-600 hover:text-blue-700 inline-flex items-center gap-0.5"
+                              title="Edit email address"
+                            >
+                              <Pencil className="w-2.5 h-2.5" />
+                              <span>Edit</span>
+                            </button>
+                          )}
                         </div>
+                        {editingEmail ? (
+                          <div className="mt-1 space-y-1.5">
+                            <input
+                              type="email"
+                              value={emailDraft}
+                              onChange={(e) => setEmailDraft(e.target.value)}
+                              placeholder="name@company.com"
+                              className="w-full rounded-lg border border-blue-300 bg-white px-2 py-1 text-xs font-semibold text-gray-900 outline-none focus:ring-2 focus:ring-blue-500/20"
+                            />
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => handleSaveLeadEmail(selectedLead)}
+                                disabled={savingEmail}
+                                className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-bold hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1"
+                              >
+                                {savingEmail ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Check className="w-2.5 h-2.5" />}
+                                <span>Save</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingEmail(false);
+                                  setEmailDraft(selectedLead.email || '');
+                                }}
+                                disabled={savingEmail}
+                                className="px-2 py-0.5 rounded-md bg-gray-200 text-gray-700 text-[10px] font-bold hover:bg-gray-300 inline-flex items-center gap-0.5"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                                <span>Cancel</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-xs font-extrabold text-gray-900 truncate">
+                            {selectedLead.email || 'No email found'}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -1218,10 +1545,51 @@ export default function Home() {
                       )}
                     </div>
 
+                    <div className="space-y-2.5">
+                      <div>
+                        <label
+                          htmlFor="outreach-subject-draft"
+                          className="block text-[10px] font-extrabold uppercase tracking-wider text-gray-500 mb-1"
+                        >
+                          Email Subject
+                        </label>
+                        <input
+                          id="outreach-subject-draft"
+                          type="text"
+                          value={outreachSubjectDraft}
+                          onChange={(e) => setOutreachSubjectDraft(e.target.value)}
+                          placeholder="Outreach subject line..."
+                          className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-semibold text-gray-900 outline-none focus:border-blue-500"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="outreach-body-draft"
+                          className="block text-[10px] font-extrabold uppercase tracking-wider text-gray-500 mb-1"
+                        >
+                          Message Body (Email / Custom SMS)
+                        </label>
+                        <textarea
+                          id="outreach-body-draft"
+                          rows={4}
+                          value={outreachBodyDraft}
+                          onChange={(e) => setOutreachBodyDraft(e.target.value)}
+                          placeholder="Personalized outreach message..."
+                          className="w-full resize-y rounded-xl border border-gray-200 bg-white px-3 py-2 text-xs font-medium text-gray-800 outline-none focus:border-blue-500"
+                        />
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       <button
-                        onClick={() => handleSendOutreach(selectedLead, 'email')}
-                        disabled={!selectedLead.email}
+                        onClick={() =>
+                          handleSendOutreach(selectedLead, 'email', {
+                            subject: outreachSubjectDraft,
+                            customMessage: outreachBodyDraft
+                          })
+                        }
+                        disabled={!selectedLead.email || sendingSingleOutreach}
                         className="btn text-xs py-2 px-3.5 shadow-sm flex items-center gap-1.5 disabled:opacity-40"
                       >
                         <Mail size={13} />
@@ -1229,8 +1597,12 @@ export default function Home() {
                       </button>
 
                       <button
-                        onClick={() => handleSendOutreach(selectedLead, 'sms')}
-                        disabled={!selectedLead.phone}
+                        onClick={() =>
+                          handleSendOutreach(selectedLead, 'sms', {
+                            customMessage: outreachBodyDraft
+                          })
+                        }
+                        disabled={!selectedLead.phone || sendingSingleOutreach}
                         className="btn secondary text-xs py-2 px-3.5 flex items-center gap-1.5 disabled:opacity-40"
                       >
                         <MessageSquare size={13} className="text-gray-600" />
@@ -1749,6 +2121,7 @@ export default function Home() {
           isOpen={composerOpen}
           onClose={() => setComposerOpen(false)}
           onStart={handleStartCampaign}
+          onStartStructured={handleStartStructured}
           starting={false}
         />
         <CampaignLivePanel

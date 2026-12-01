@@ -218,6 +218,15 @@ export interface AppSettings {
 
 export type LeadModelSegmentKind = 'niche' | 'source' | 'city' | 'matched_keyword' | 'weakness';
 
+export type LeadModelCalibrationStage = 'cold_start' | 'warming' | 'calibrated';
+
+export interface LeadModelDemoLift {
+  withDemoWinRate: number;
+  withoutDemoWinRate: number;
+  withDemoCount: number;
+  withoutDemoCount: number;
+}
+
 export interface LeadModelInsight {
   key: string;
   label: string;
@@ -260,6 +269,7 @@ export interface LeadModelState {
   sampleCount: number;
   positiveCount: number;
   accuracy: number;
+  demoLift?: LeadModelDemoLift;
   updatedAt: string;
 }
 
@@ -269,6 +279,8 @@ export interface LeadModelSummary {
   accuracy: number;
   baselineWinRate: number;
   isTrained: boolean;
+  calibrationStage: LeadModelCalibrationStage;
+  demoLift?: LeadModelDemoLift;
   updatedAt: string;
   topPositiveDrivers: LeadModelFeatureWeight[];
   topNegativeDrivers: LeadModelFeatureWeight[];

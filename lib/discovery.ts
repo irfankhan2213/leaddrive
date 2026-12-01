@@ -95,15 +95,9 @@ export async function discoverInstagramProspects(input: CampaignInput, keywords:
     }
   }
 
-  // 3. If still no handles, generate algorithmic niche handles for Apify scrape
+  // 3. Do not fabricate fake handles when neither manual handles nor SERPAPI results exist.
   if (targetHandlesOrUrls.length === 0) {
-    const cleanAudience = input.audience.toLowerCase().replace(/[^a-z0-9]/g, '');
-    const cleanLoc = primaryLocation.toLowerCase().replace(/[^a-z0-9]/g, '');
-    targetHandlesOrUrls = [
-      `${cleanAudience}${cleanLoc}`,
-      `${cleanLoc}${cleanAudience}`,
-      cleanAudience
-    ].filter(Boolean);
+    return [];
   }
 
   // 4. Scrape & enrich profiles/posts using Apify Instagram Scraper Actor
@@ -161,7 +155,7 @@ export async function discoverInstagramProspects(input: CampaignInput, keywords:
   return dedupeProspects(results).slice(0, limit);
 }
 
-async function discoverGoogleMapsProspects(input: CampaignInput, keywords: string[]) {
+export async function discoverGoogleMapsProspects(input: CampaignInput, keywords: string[]) {
   const apiKey = process.env.SERPAPI_KEY;
   if (!apiKey) throw new Error('SERPAPI_KEY is required for Google Maps lead discovery.');
 
@@ -169,30 +163,43 @@ async function discoverGoogleMapsProspects(input: CampaignInput, keywords: strin
   const locations = parseLocations(input.locations);
   const queries = buildSearchQueries(input, keywords, locations);
   const results: DiscoveredProspect[] = [];
+  const pageOffsets = [0, 20, 40];
 
   for (const query of queries) {
     if (results.length >= limit) break;
-    const url = new URL('https://serpapi.com/search.json');
-    url.searchParams.set('engine', 'google_maps');
-    url.searchParams.set('q', query.q);
-    url.searchParams.set('type', 'search');
-    url.searchParams.set('api_key', apiKey);
 
-    const res = await fetchWithRetry(url, {}, { timeoutMs: 20_000, retries: 1 });
-    if (!res.ok) throw new Error(`SerpAPI Google Maps failed: ${res.status} ${await res.text()}`);
-    const data = (await res.json()) as {
-      local_results?: Array<Record<string, unknown>>;
-      place_results?: Record<string, unknown>;
-      error?: string;
-    };
-    if (data.error) throw new Error(`SerpAPI error: ${data.error}`);
-
-    const localResults = Array.isArray(data.local_results) ? data.local_results : [];
-    for (const item of localResults) {
-      const prospect = mapSerpApiResult(item, input, query.q, query.location);
-      if (!prospect.company_name) continue;
-      results.push(prospect);
+    for (const start of pageOffsets) {
       if (results.length >= limit) break;
+
+      const url = new URL('https://serpapi.com/search.json');
+      url.searchParams.set('engine', 'google_maps');
+      url.searchParams.set('q', query.q);
+      url.searchParams.set('type', 'search');
+      url.searchParams.set('start', String(start));
+      url.searchParams.set('api_key', apiKey);
+
+      const res = await fetchWithRetry(url, {}, { timeoutMs: 20_000, retries: 1 });
+      if (!res.ok) throw new Error(`SerpAPI Google Maps failed: ${res.status} ${await res.text()}`);
+      const data = (await res.json()) as {
+        local_results?: Array<Record<string, unknown>>;
+        place_results?: Record<string, unknown>;
+        error?: string;
+      };
+      if (data.error) throw new Error(`SerpAPI error: ${data.error}`);
+
+      const localResults = Array.isArray(data.local_results) ? data.local_results : [];
+      if (localResults.length === 0) break;
+
+      let addedThisPage = 0;
+      for (const item of localResults) {
+        const prospect = mapSerpApiResult(item, input, query.q, query.location);
+        if (!prospect.company_name) continue;
+        results.push(prospect);
+        addedThisPage += 1;
+        if (results.length >= limit) break;
+      }
+
+      if (addedThisPage === 0) break;
     }
   }
 

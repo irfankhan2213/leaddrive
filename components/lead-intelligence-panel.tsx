@@ -102,6 +102,18 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
 
   const accuracyPct = model ? Math.round(model.accuracy * 100) : 0;
   const winRatePct = model ? Math.round(model.baselineWinRate * 100) : 0;
+  const calibrationMeta =
+    model?.calibrationStage === 'calibrated'
+      ? { label: 'Calibrated', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' }
+      : model?.calibrationStage === 'warming'
+      ? { label: 'Warming', cls: 'bg-amber-50 text-amber-700 border-amber-200' }
+      : { label: 'Cold start', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  const demoLift = model?.demoLift;
+  const hasDemoLiftData =
+    Boolean(demoLift) && (demoLift!.withDemoCount > 0 || demoLift!.withoutDemoCount > 0);
+  const withDemoPct = demoLift ? Math.round(demoLift.withDemoWinRate * 100) : 0;
+  const withoutDemoPct = demoLift ? Math.round(demoLift.withoutDemoWinRate * 100) : 0;
+  const demoDeltaPct = withDemoPct - withoutDemoPct;
 
   return (
     <div className="panel p-6 space-y-5">
@@ -117,15 +129,22 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
                 Lead Intelligence &amp; Self-Learning Model
               </h3>
               {model && (
-                <span
-                  className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${
-                    model.isTrained
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-amber-50 text-amber-700 border-amber-200'
-                  }`}
-                >
-                  {model.isTrained ? 'Active & Trained' : 'Untrained (Prior Mode)'}
-                </span>
+                <>
+                  <span
+                    className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${
+                      model.isTrained
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                    }`}
+                  >
+                    {model.isTrained ? 'Active & Trained' : 'Untrained (Prior Mode)'}
+                  </span>
+                  <span
+                    className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${calibrationMeta.cls}`}
+                  >
+                    {calibrationMeta.label}
+                  </span>
+                </>
               )}
             </div>
             <p className="text-xs text-gray-500 font-medium mt-0.5">
@@ -222,6 +241,42 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
               <div className="text-[11px] font-medium text-gray-500">Auto-updates on ratings</div>
             </div>
           </div>
+
+          {hasDemoLiftData && demoLift && (
+            <div className="p-3.5 rounded-2xl bg-blue-50/50 border border-blue-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
+                  Demo Impact (With Demo vs No Demo)
+                </div>
+                <div className="text-xs text-gray-600 font-medium mt-0.5">
+                  Comparing conversion win rates across leads with live v0 demos vs plain outreach
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="px-3 py-1.5 rounded-xl bg-white border border-blue-100 text-xs">
+                  <span className="text-gray-500 font-semibold">With demo: </span>
+                  <span className="font-extrabold text-gray-900 tabular-nums">{withDemoPct}%</span>
+                  <span className="text-[10px] text-gray-400 ml-1">({demoLift.withDemoCount})</span>
+                </div>
+                <div className="px-3 py-1.5 rounded-xl bg-white border border-gray-200 text-xs">
+                  <span className="text-gray-500 font-semibold">No demo: </span>
+                  <span className="font-extrabold text-gray-900 tabular-nums">{withoutDemoPct}%</span>
+                  <span className="text-[10px] text-gray-400 ml-1">({demoLift.withoutDemoCount})</span>
+                </div>
+                {demoLift.withDemoCount > 0 && demoLift.withoutDemoCount > 0 && (
+                  <span
+                    className={`text-[10px] font-extrabold px-2.5 py-1 rounded-full border tabular-nums ${
+                      demoDeltaPct >= 0
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-rose-50 text-rose-700 border-rose-200'
+                    }`}
+                  >
+                    {demoDeltaPct >= 0 ? `+${demoDeltaPct}%` : `${demoDeltaPct}%`} lift
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Learned Feature Signals + What Is Working */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

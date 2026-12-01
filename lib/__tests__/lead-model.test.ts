@@ -294,9 +294,72 @@ test('trainLeadModel separates hot/converted leads from cold/skipped leads and g
 
   const summary = toLeadModelSummary(model);
   assert.equal(summary.isTrained, true);
+  assert.equal(summary.calibrationStage, 'warming');
   assert.ok(summary.topPositiveDrivers.length > 0);
   assert.equal(summary.topNiches[0].label, 'Dental Clinics');
   assert.ok(summary.topNiches[0].winRate > 0.7 && summary.topNiches[0].winRate < 1);
+  // Single-sample segments (Med Spa has total=1) must not be boosted into guidance
+  assert.ok(!guidance.boostNiches.includes('Med Spa'));
+});
+
+test('calibrationStage transitions cold_start -> warming -> calibrated, demoLift computes demo vs no-demo win rates, and cold-start guidance stays empty', () => {
+  // Cold start (< 5 samples): guidance must remain empty even with 100% wins
+  const coldStartLeads: Lead[] = [
+    makeLead({ id: 'cs-1', niche: 'Law Firms', city: 'Chicago', matched_keyword: 'injury lawyer', hot_rating: 'hot', demo_url: 'https://demo.example.com/1' }),
+    makeLead({ id: 'cs-2', niche: 'Law Firms', city: 'Chicago', matched_keyword: 'injury lawyer', hot_rating: 'hot', demo_url: 'https://demo.example.com/2' }),
+    makeLead({ id: 'cs-3', niche: 'Bakery', city: 'Miami', matched_keyword: 'bakery', hot_rating: 'cold' }),
+  ];
+  const coldStartModel = trainLeadModel(coldStartLeads);
+  const coldStartSummary = toLeadModelSummary(coldStartModel);
+  assert.equal(coldStartSummary.calibrationStage, 'cold_start');
+  assert.equal(coldStartSummary.searchGuidance.summary, '');
+  assert.deepEqual(coldStartSummary.searchGuidance.boostNiches, []);
+  assert.deepEqual(coldStartSummary.demoLift, {
+    withDemoWinRate: 1,
+    withoutDemoWinRate: 0,
+    withDemoCount: 2,
+    withoutDemoCount: 1,
+  });
+
+  // Calibrated (>= 20 samples) with mixed demo vs no-demo outcomes
+  const calibratedLeads: Lead[] = [];
+  for (let i = 0; i < 10; i++) {
+    calibratedLeads.push(
+      makeLead({
+        id: `cal-demo-win-${i}`,
+        niche: 'Dental Clinics',
+        city: 'Austin',
+        matched_keyword: 'dentist Austin',
+        email: `win${i}@dental.com`,
+        demo_url: `https://demo.example.com/${i}`,
+        hot_rating: i < 8 ? 'hot' : 'cold',
+      })
+    );
+  }
+  for (let i = 0; i < 10; i++) {
+    calibratedLeads.push(
+      makeLead({
+        id: `cal-nodemo-${i}`,
+        niche: 'Bakery',
+        city: 'Dallas',
+        matched_keyword: 'bakery Dallas',
+        hot_rating: i < 2 ? 'hot' : 'cold',
+      })
+    );
+  }
+
+  const calibratedModel = trainLeadModel(calibratedLeads);
+  const calibratedSummary = toLeadModelSummary(calibratedModel);
+  assert.equal(calibratedSummary.calibrationStage, 'calibrated');
+  assert.equal(calibratedSummary.sampleCount, 20);
+  assert.deepEqual(calibratedSummary.demoLift, {
+    withDemoWinRate: 0.8,
+    withoutDemoWinRate: 0.2,
+    withDemoCount: 10,
+    withoutDemoCount: 10,
+  });
+  assert.ok(calibratedSummary.searchGuidance.boostNiches.includes('Dental Clinics'));
+  assert.ok(!calibratedSummary.searchGuidance.boostNiches.includes('Bakery'));
 });
 
 test('predictLeadQuality falls back cleanly on untrained empty model', () => {

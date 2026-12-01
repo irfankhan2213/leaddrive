@@ -10,6 +10,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Lead, OutreachChannel } from '@/lib/types';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_BATCH = 100;
 
 export async function POST(req: Request) {
@@ -19,7 +20,7 @@ export async function POST(req: Request) {
   const rl = checkRateLimit(req, 'outreach_batch', 6, 60_000);
   if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
 
-  let body: { leadIds?: string[]; channel?: OutreachChannel; customTemplate?: string };
+  let body: { leadIds?: string[]; channel?: OutreachChannel; customTemplate?: string; customMessage?: string };
   try {
     body = (await req.json()) as typeof body;
   } catch {
@@ -66,37 +67,49 @@ export async function POST(req: Request) {
     let smsSent = false;
     let errorMsg = '';
 
-    if ((channel === 'email' || channel === 'multi') && lead.email) {
-      const subject = lead.outreach_subject || `${lead.company_name.split(' ')[0]} ${lead.city ? `in ${lead.city}` : ''} demo concept`;
-      const bodyText = lead.outreach_body ||
-        [
-          `Hi ${lead.contact_name ? lead.contact_name.split(' ')[0] : 'there'},`,
-          ``,
-          `I built a custom interactive demo showing what a high-converting version of ${lead.company_name}'s site could look like:`,
-          ``,
-          demoUrl
-        ].join('\n');
-
-      const res = await sendResendEmail({
-        to: lead.email,
-        subject,
-        bodyText,
-        lead: { ...lead, demo_url: demoUrl },
-        settings,
-        baseUrl
-      });
-
-      if (res.success) {
-        emailSent = true;
-        await recordEvent(auth.supabase, lead.id, { channel: 'email', provider_id: res.messageId, to: lead.email });
+    const trimmedEmail = lead.email?.trim() || '';
+    if ((channel === 'email' || channel === 'multi') && trimmedEmail) {
+      if (!EMAIL_RE.test(trimmedEmail)) {
+        errorMsg = `Invalid email address: ${trimmedEmail}`;
       } else {
-        errorMsg = res.error || 'Email send failed';
-        logError('outreach-batch:email', new Error(errorMsg), { leadId: lead.id });
+        const customEmailRaw = body.customMessage ?? body.customTemplate;
+        const customEmailBody = customEmailRaw
+          ? customEmailRaw.replace(/\{\{demo_url\}\}/gi, demoUrl).slice(0, 10_000)
+          : undefined;
+        const subject = lead.outreach_subject || `${lead.company_name.split(' ')[0]} ${lead.city ? `in ${lead.city}` : ''} demo concept`;
+        const bodyText =
+          customEmailBody ||
+          lead.outreach_body ||
+          [
+            `Hi ${lead.contact_name ? lead.contact_name.split(' ')[0] : 'there'},`,
+            ``,
+            `I built a custom interactive demo showing what a high-converting version of ${lead.company_name}'s site could look like:`,
+            ``,
+            demoUrl
+          ].join('\n');
+
+        const res = await sendResendEmail({
+          to: trimmedEmail,
+          subject,
+          bodyText,
+          lead: { ...lead, email: trimmedEmail, demo_url: demoUrl },
+          settings,
+          baseUrl
+        });
+
+        if (res.success) {
+          emailSent = true;
+          await recordEvent(auth.supabase, lead.id, { channel: 'email', provider_id: res.messageId, to: trimmedEmail });
+        } else {
+          errorMsg = res.error || 'Email send failed';
+          logError('outreach-batch:email', new Error(errorMsg), { leadId: lead.id });
+        }
       }
     }
 
     if ((channel === 'sms' || channel === 'multi') && lead.phone) {
-      const smsBody = buildSmsOutreach(lead, body.customTemplate?.slice(0, 1000));
+      const customSmsRaw = (body.customMessage ?? body.customTemplate)?.slice(0, 1000);
+      const smsBody = buildSmsOutreach({ ...lead, demo_url: demoUrl }, customSmsRaw);
       const res = await sendTwilioSms({
         to: lead.phone,
         body: smsBody,

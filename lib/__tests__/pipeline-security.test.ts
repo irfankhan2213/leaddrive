@@ -1,9 +1,40 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import nodeModule from 'node:module';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { getBaseUrl as GetBaseUrlFn } from '../http';
 import type { inspectWebsite as InspectWebsiteFn } from '../website';
 import type { buildDemoPrompt as BuildDemoPromptFn, parseProspects as ParseProspectsFn } from '../pipeline';
+import type * as AiPromptsMod from '../ai-prompts';
+import type * as DiscoveryMod from '../discovery';
 import type { AppSettings, CampaignInput, Lead } from '../types';
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const modWithHooks = nodeModule as unknown as {
+  registerHooks?: (hooks: {
+    resolve: (
+      specifier: string,
+      context: { parentURL?: string },
+      nextResolve: (specifier: string, context: { parentURL?: string }) => unknown
+    ) => unknown;
+  }) => void;
+};
+
+modWithHooks.registerHooks?.({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith('@/')) {
+      const targetBase = path.join(repoRoot, specifier.slice(2));
+      for (const ext of ['', '.ts', '.tsx', '.js']) {
+        if (fs.existsSync(targetBase + ext) && fs.statSync(targetBase + ext).isFile()) {
+          return { shortCircuit: true, url: pathToFileURL(targetBase + ext).href };
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  }
+});
 
 const { getBaseUrl } = (await import(new URL('../http.ts', import.meta.url).href)) as {
   getBaseUrl: typeof GetBaseUrlFn;
@@ -15,6 +46,17 @@ const { buildDemoPrompt, parseProspects } = (await import(new URL('../pipeline.t
   buildDemoPrompt: typeof BuildDemoPromptFn;
   parseProspects: typeof ParseProspectsFn;
 };
+const {
+  buildKeywordGenerationPrompt,
+  buildLeadAnalysisPrompt,
+  extractJsonArrayText,
+  extractJsonObjectText
+} = (await import(new URL('../ai-prompts.ts', import.meta.url).href)) as typeof AiPromptsMod;
+const {
+  dedupeProspects,
+  discoverGoogleMapsProspects,
+  discoverInstagramProspects
+} = (await import(new URL('../discovery.ts', import.meta.url).href)) as typeof DiscoveryMod;
 
 function makeInput(sourcePayload: string, overrides: Partial<CampaignInput> = {}): CampaignInput {
   return {
@@ -232,4 +274,147 @@ test('buildDemoPrompt embeds real lead facts and agency settings', () => {
   assert.match(prompt, /Missing mobile booking flow/);
   assert.match(prompt, /Apex Studio/);
   assert.match(prompt, /Emphasize same-day emergency appointments\./);
+});
+
+test('lib/ai-prompts builds shared keyword and AIDA lead-analysis prompts and extracts JSON cleanly', () => {
+  const kwPrompt = buildKeywordGenerationPrompt({
+    audience: 'cosmetic dentists',
+    locations: 'Austin, TX',
+    source: 'google_maps',
+    learnedGuidance: 'favor high-review Austin clinics with missing booking CTAs',
+    minQueries: 5,
+    maxQueries: 8
+  });
+  assert.match(kwPrompt, /cosmetic dentists/);
+  assert.match(kwPrompt, /Austin, TX/);
+  assert.match(kwPrompt, /favor high-review Austin clinics with missing booking CTAs/);
+  assert.match(kwPrompt, /5 to 8/);
+
+  const lead: Lead = {
+    id: '22222222-2222-4222-8222-222222222222',
+    company_name: 'Oakwood Dental',
+    niche: 'Dentistry',
+    source: 'google_maps',
+    website_url: 'https://oakwood.example.org',
+    city: 'Dallas, TX',
+    phone: '+1 214-555-0199',
+    rating: 4.8,
+    reviews_count: 95,
+    status: 'scraped',
+    fit_score: 75,
+    weakness: 'Slow mobile booking',
+    qualification_reason: 'Strong reviews',
+    signals: [{ label: 'Mobile viewport', value: 'Missing', severity: 'critical' }],
+    demo_type: 'website',
+    demo_prompt: '',
+    outreach_subject: 'Idea',
+    outreach_body: 'Body',
+    opens: 0,
+    clicks: 0,
+    replies: 0,
+    created_at: '2026-01-01T00:00:00.000Z'
+  };
+
+  const analysisPrompt = buildLeadAnalysisPrompt(lead, { includeSignals: true });
+  assert.match(analysisPrompt, /AIDA/);
+  assert.match(analysisPrompt, /\{\{demo_url\}\}/);
+  assert.match(analysisPrompt, /Oakwood Dental/);
+  assert.match(analysisPrompt, /"signals"/);
+
+  assert.equal(extractJsonObjectText('```json\n{"fit_score": 88}\n```'), '{"fit_score": 88}');
+  assert.equal(extractJsonArrayText('Here are queries:\n```json\n["q1", "q2"]\n```'), '["q1", "q2"]');
+});
+
+test('discoverGoogleMapsProspects paginates start offsets 0, 20, 40 when under limit', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevSerpKey = process.env.SERPAPI_KEY;
+  process.env.SERPAPI_KEY = 'test-serp-key';
+
+  const seenStarts: string[] = [];
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const start = url.searchParams.get('start') || '0';
+      seenStarts.push(start);
+
+      const pageItems =
+        start === '0'
+          ? [
+              { title: 'Alpha Dental', website: 'https://alpha.example.org', phone: '512-555-0101', address: '100 Main St, Austin, TX', rating: 4.8, reviews: 50 },
+              { title: 'Beta Dental', website: 'https://beta.example.org', phone: '512-555-0102', address: '102 Main St, Austin, TX', rating: 4.6, reviews: 30 }
+            ]
+          : start === '20'
+          ? [
+              { title: 'Gamma Dental', website: 'https://gamma.example.org', phone: '512-555-0103', address: '104 Main St, Austin, TX', rating: 4.9, reviews: 80 }
+            ]
+          : [
+              { title: 'Delta Dental', website: 'https://delta.example.org', phone: '512-555-0104', address: '106 Main St, Austin, TX', rating: 4.7, reviews: 40 }
+            ];
+
+      return new Response(JSON.stringify({ local_results: pageItems }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }) as typeof fetch;
+
+    const prospects = await discoverGoogleMapsProspects(
+      makeInput('', { source: 'google_maps', limit: 4 }),
+      ['dentists in Austin, TX']
+    );
+
+    assert.deepEqual(seenStarts, ['0', '20', '40']);
+    assert.equal(prospects.length, 4);
+    assert.deepEqual(
+      prospects.map((p) => p.company_name),
+      ['Alpha Dental', 'Beta Dental', 'Gamma Dental', 'Delta Dental']
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevSerpKey === undefined) delete process.env.SERPAPI_KEY;
+    else process.env.SERPAPI_KEY = prevSerpKey;
+  }
+});
+
+test('discoverInstagramProspects returns empty without fabricating handles when SERPAPI_KEY and manual handles are absent', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevSerp = process.env.SERPAPI_KEY;
+  const prevApify = process.env.APIFY_TOKEN;
+  delete process.env.SERPAPI_KEY;
+  process.env.APIFY_TOKEN = 'test-apify-token';
+
+  let fetchCalled = false;
+  globalThis.fetch = (async () => {
+    fetchCalled = true;
+    throw new Error('fetch should not run for fabricated Instagram handles');
+  }) as typeof fetch;
+
+  try {
+    const results = await discoverInstagramProspects(
+      makeInput('', { source: 'instagram', audience: 'dentists', locations: 'London', limit: 10 }),
+      ['dentists in London']
+    );
+    assert.deepEqual(results, []);
+    assert.equal(fetchCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevSerp === undefined) delete process.env.SERPAPI_KEY;
+    else process.env.SERPAPI_KEY = prevSerp;
+    if (prevApify === undefined) delete process.env.APIFY_TOKEN;
+    else process.env.APIFY_TOKEN = prevApify;
+  }
+});
+
+test('dedupeProspects removes duplicates and prioritizes leads with contact info', () => {
+  const deduped = dedupeProspects([
+    { company_name: 'No Contact Co', website_url: 'https://nocontact.example.org', source: 'google_maps' },
+    { company_name: 'Email Co', website_url: 'https://emailco.example.org', email: 'hi@emailco.org', source: 'google_maps' },
+    { company_name: 'Email Co', website_url: 'https://www.emailco.example.org/', email: 'hi@emailco.org', source: 'google_maps' },
+    { company_name: 'Phone Co', website_url: 'https://phoneco.example.org', phone: '512-555-0199', source: 'google_maps' }
+  ]);
+
+  assert.equal(deduped.length, 3);
+  assert.deepEqual(
+    deduped.map((p) => p.company_name),
+    ['Email Co', 'Phone Co', 'No Contact Co']
+  );
 });

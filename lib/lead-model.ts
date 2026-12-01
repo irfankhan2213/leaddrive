@@ -2,6 +2,8 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   DigitalSignal,
   Lead,
+  LeadModelCalibrationStage,
+  LeadModelDemoLift,
   LeadModelFeatureWeight,
   LeadModelInsight,
   LeadModelSegmentKind,
@@ -523,6 +525,33 @@ export function trainLeadModel(
     recordSegmentObservation(rawSegments.weakness, classifyWeaknessPattern(sample.lead), isWin);
   }
 
+  // Compute demo vs no-demo win-rate lift across labeled leads
+  let withDemoCount = 0;
+  let withDemoWins = 0;
+  let withoutDemoCount = 0;
+  let withoutDemoWins = 0;
+  for (const sample of samples) {
+    const isWin = sample.y >= 0.5;
+    const hasDemo = Boolean(
+      (sample.lead.demo_url && sample.lead.demo_url.trim()) ||
+        (sample.lead.v0_chat_id && sample.lead.v0_chat_id.trim()) ||
+        sample.lead.status === 'demo_ready'
+    );
+    if (hasDemo) {
+      withDemoCount += 1;
+      if (isWin) withDemoWins += 1;
+    } else {
+      withoutDemoCount += 1;
+      if (isWin) withoutDemoWins += 1;
+    }
+  }
+  const demoLift: LeadModelDemoLift = {
+    withDemoWinRate: withDemoCount > 0 ? Number((withDemoWins / withDemoCount).toFixed(4)) : 0,
+    withoutDemoWinRate: withoutDemoCount > 0 ? Number((withoutDemoWins / withoutDemoCount).toFixed(4)) : 0,
+    withDemoCount,
+    withoutDemoCount,
+  };
+
   const segmentStats: LeadModelSegmentStats = {
     niche: finalizeSegmentBucket(rawSegments.niche, 'niche', baselineWinRate),
     source: finalizeSegmentBucket(rawSegments.source, 'source', baselineWinRate),
@@ -540,6 +569,7 @@ export function trainLeadModel(
     sampleCount: samples.length,
     positiveCount,
     accuracy,
+    demoLift,
     updatedAt: new Date().toISOString(),
   };
 }
@@ -650,16 +680,23 @@ export function predictLeadQuality(lead: Partial<Lead>, model: LeadModelState): 
   return { score, probability, reasons };
 }
 
+export function getCalibrationStage(sampleCount: number): LeadModelCalibrationStage {
+  if (sampleCount >= 20) return 'calibrated';
+  if (sampleCount >= 5) return 'warming';
+  return 'cold_start';
+}
+
 function selectTopWinningSegments(
   bucket: Record<string, LeadModelInsight> | undefined,
   baselineWinRate: number,
-  sampleCount: number,
   limit = 3
 ): LeadModelInsight[] {
   if (!bucket) return [];
-  const minTotal = sampleCount >= 8 ? 2 : 1;
   return Object.values(bucket)
-    .filter((item) => item.total >= minTotal && item.wins > 0 && item.winRate >= Math.max(0.45, baselineWinRate))
+    .filter((item) => {
+      const lift = item.lift ?? item.winRate - baselineWinRate;
+      return item.total >= 2 && item.wins > 0 && lift > 0 && item.winRate > baselineWinRate;
+    })
     .sort((a, b) => {
       if (Math.abs(b.winRate - a.winRate) > 0.01) return b.winRate - a.winRate;
       return b.wins - a.wins;
@@ -669,10 +706,11 @@ function selectTopWinningSegments(
 
 /**
  * Builds concise search guidance highlighting top winning niches, keywords,
- * cities, and sources to bias future query expansion.
+ * cities, and sources to bias future query expansion. Guarded against cold-start
+ * (< 5 labeled samples) and single-sample overfitting (requires total >= 2).
  */
 export function buildLearnedSearchGuidance(model: LeadModelState): LearnedSearchGuidance {
-  if (!model || model.sampleCount === 0) {
+  if (!model || getCalibrationStage(model.sampleCount) === 'cold_start') {
     return {
       summary: '',
       boostNiches: [],
@@ -682,15 +720,14 @@ export function buildLearnedSearchGuidance(model: LeadModelState): LearnedSearch
     };
   }
 
-  const topNiches = selectTopWinningSegments(model.segmentStats?.niche, model.baselineWinRate, model.sampleCount, 3);
+  const topNiches = selectTopWinningSegments(model.segmentStats?.niche, model.baselineWinRate, 3);
   const topKeywords = selectTopWinningSegments(
     model.segmentStats?.matched_keyword,
     model.baselineWinRate,
-    model.sampleCount,
     3
   );
-  const topCities = selectTopWinningSegments(model.segmentStats?.city, model.baselineWinRate, model.sampleCount, 3);
-  const topSources = selectTopWinningSegments(model.segmentStats?.source, model.baselineWinRate, model.sampleCount, 3);
+  const topCities = selectTopWinningSegments(model.segmentStats?.city, model.baselineWinRate, 3);
+  const topSources = selectTopWinningSegments(model.segmentStats?.source, model.baselineWinRate, 3);
 
   const boostNiches = topNiches.map((i) => i.label);
   const boostKeywords = topKeywords.map((i) => i.label);
@@ -753,6 +790,8 @@ export function toLeadModelSummary(model: LeadModelState): LeadModelSummary {
     accuracy: model.accuracy,
     baselineWinRate: model.baselineWinRate,
     isTrained,
+    calibrationStage: getCalibrationStage(model.sampleCount),
+    demoLift: model.demoLift,
     updatedAt: model.updatedAt,
     topPositiveDrivers,
     topNegativeDrivers,
@@ -815,6 +854,23 @@ function deserializeModelRow(row: Record<string, unknown>): LeadModelState {
     typeof rawWeights.positiveCount === 'number'
       ? rawWeights.positiveCount
       : Math.round(baselineWinRate * sampleCount);
+  const rawDemoLift =
+    rawWeights.demoLift && typeof rawWeights.demoLift === 'object'
+      ? (rawWeights.demoLift as Record<string, unknown>)
+      : null;
+  const demoLift: LeadModelDemoLift | undefined =
+    rawDemoLift &&
+    typeof rawDemoLift.withDemoWinRate === 'number' &&
+    typeof rawDemoLift.withoutDemoWinRate === 'number' &&
+    typeof rawDemoLift.withDemoCount === 'number' &&
+    typeof rawDemoLift.withoutDemoCount === 'number'
+      ? {
+          withDemoWinRate: rawDemoLift.withDemoWinRate,
+          withoutDemoWinRate: rawDemoLift.withoutDemoWinRate,
+          withDemoCount: rawDemoLift.withDemoCount,
+          withoutDemoCount: rawDemoLift.withoutDemoCount,
+        }
+      : undefined;
   const updatedAt = typeof row.updated_at === 'string' ? row.updated_at : new Date().toISOString();
 
   return {
@@ -826,6 +882,7 @@ function deserializeModelRow(row: Record<string, unknown>): LeadModelState {
     sampleCount,
     positiveCount,
     accuracy,
+    demoLift,
     updatedAt,
   };
 }
@@ -891,6 +948,7 @@ export async function saveUserLeadModel(
         bias: model.bias,
         baselineWinRate: model.baselineWinRate,
         positiveCount: model.positiveCount,
+        demoLift: model.demoLift,
         features: model.weights,
       },
       segment_stats: model.segmentStats,

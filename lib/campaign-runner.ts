@@ -106,34 +106,47 @@ export async function runCampaign(opts: RunCampaignOptions): Promise<void> {
     // 1. Keywords
     emit({ type: 'status', phase: 'keywords', message: 'Expanding your request into search queries…' });
     let keywords: string[] = [];
-    const keywordAudience = learnedGuidance.summary
-      ? `${input.audience} (Learned guidance: ${learnedGuidance.summary})`
-      : input.audience;
+    const learnedGuidanceSummary = learnedGuidance.summary || undefined;
     if (aiEnabled) {
       try {
         if (isVertexActive) {
           keywords = await withTimeout(
             generateVertexCampaignKeywords(
-              { ...input, audience: keywordAudience },
+              input,
               {
                 projectId: settings.gcpProjectId || undefined,
                 location: settings.gcpLocation || undefined,
                 model: settings.vertexModel || settings.aiModel,
                 enableGrounding: settings.vertexGrounding
-              }
+              },
+              learnedGuidanceSummary
             ),
             AI_CALL_TIMEOUT_MS,
             'keyword-generation'
           );
         } else if (aiProvider === 'anthropic' && aiApiKey) {
           keywords = await withTimeout(
-            generateCampaignKeywordsAnthropic(keywordAudience, input.locations, input.source, aiApiKey, aiModel ?? undefined),
+            generateCampaignKeywordsAnthropic(
+              input.audience,
+              input.locations,
+              input.source,
+              aiApiKey,
+              aiModel ?? undefined,
+              learnedGuidanceSummary
+            ),
             AI_CALL_TIMEOUT_MS,
             'keyword-generation'
           );
         } else if (aiApiKey) {
           keywords = await withTimeout(
-            generateCampaignKeywords(keywordAudience, input.locations, input.source, aiApiKey, aiModel ?? undefined),
+            generateCampaignKeywords(
+              input.audience,
+              input.locations,
+              input.source,
+              aiApiKey,
+              aiModel ?? undefined,
+              learnedGuidanceSummary
+            ),
             AI_CALL_TIMEOUT_MS,
             'keyword-generation'
           );

@@ -62,8 +62,11 @@ export async function POST(req: Request) {
     body.subject?.slice(0, 200) ||
     lead.outreach_subject ||
     `${lead.company_name.split(' ')[0]} ${lead.city ? `in ${lead.city}` : ''} demo concept`;
+  const expandedCustomEmail = body.customMessage
+    ? body.customMessage.replace(/\{\{demo_url\}\}/gi, demoUrl).slice(0, 10_000)
+    : undefined;
   const emailBody =
-    body.customMessage?.slice(0, 10_000) ||
+    expandedCustomEmail ||
     lead.outreach_body ||
     buildOutreach({
       company: lead.company_name,
@@ -75,7 +78,10 @@ export async function POST(req: Request) {
       niche: lead.niche
     });
 
-  const smsText = buildSmsOutreach(lead, body.customMessage?.slice(0, 1000));
+  const expandedCustomSms = body.customMessage
+    ? body.customMessage.replace(/\{\{demo_url\}\}/gi, demoUrl).slice(0, 1000)
+    : undefined;
+  const smsText = buildSmsOutreach({ ...lead, demo_url: demoUrl }, expandedCustomSms);
 
   const results: {
     email?: { sent: boolean; messageId?: string; error?: string };

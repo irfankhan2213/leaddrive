@@ -21,7 +21,7 @@ interface ActivityFeedProps {
 
 interface ActivityItem {
   id: string;
-  type: 'opened' | 'clicked' | 'demo' | 'outreach' | 'qualified' | 'search' | 'new';
+  type: 'opened' | 'clicked' | 'demo' | 'outreach' | 'qualified' | 'converted' | 'unsubscribed' | 'search' | 'new';
   text: string;
   target?: string;
   timestamp: string;
@@ -77,6 +77,12 @@ export function ActivityFeed({ leads }: ActivityFeedProps) {
     } else if (dbEv.event_type === 'replied') {
       type = 'qualified';
       text = `Prospect replied to outreach`;
+    } else if (dbEv.event_type === 'converted') {
+      type = 'converted';
+      text = `Lead converted to client`;
+    } else if (dbEv.event_type === 'unsubscribed') {
+      type = 'unsubscribed';
+      text = `Contact unsubscribed from outreach`;
     }
 
     activities.push({
@@ -91,6 +97,26 @@ export function ActivityFeed({ leads }: ActivityFeedProps) {
   // Derive activities from leads array — engagement first, then grouped
   // discovery lines so a 25-lead campaign doesn't produce 25 near-identical rows.
   for (const lead of leads) {
+    if (lead.status === 'converted') {
+      activities.push({
+        id: `converted_${lead.id}`,
+        type: 'converted',
+        text: 'Lead converted to client',
+        target: lead.company_name,
+        timestamp: lead.created_at
+      });
+    }
+
+    if (lead.suppressed) {
+      activities.push({
+        id: `unsub_${lead.id}`,
+        type: 'unsubscribed',
+        text: 'Contact unsubscribed from outreach',
+        target: lead.company_name,
+        timestamp: lead.created_at
+      });
+    }
+
     if (lead.replies > 0) {
       activities.push({
         id: `reply_${lead.id}`,
@@ -222,6 +248,12 @@ export function ActivityFeed({ leads }: ActivityFeedProps) {
             } else if (act.type === 'qualified') {
               Icon = CheckCircle2;
               iconBg = 'bg-emerald-50 text-emerald-600 border-emerald-100';
+            } else if (act.type === 'converted') {
+              Icon = CalendarCheck;
+              iconBg = 'bg-emerald-50 text-emerald-700 border-emerald-200';
+            } else if (act.type === 'unsubscribed') {
+              Icon = AlertTriangle;
+              iconBg = 'bg-rose-50 text-rose-600 border-rose-200';
             } else if (act.type === 'search') {
               Icon = Search;
               iconBg = 'bg-indigo-50 text-indigo-600 border-indigo-100';

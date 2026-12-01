@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { requireUser } from '@/lib/api-auth';
+import { checkRateLimit, rateLimitResponse } from '@/lib/rate-limit';
 import { getUserSettings, saveUserSettings, toPublicSettings } from '@/lib/settings';
 import type { AppSettings } from '@/lib/types';
 
@@ -21,6 +22,9 @@ export async function GET() {
 export async function PUT(req: Request) {
   const auth = await requireUser();
   if (!auth.ok) return auth.response;
+
+  const rl = checkRateLimit(req, 'settings_put', 30, 60_000);
+  if (!rl.ok) return rateLimitResponse(rl.retryAfterSec);
 
   let body: Partial<AppSettings>;
   try {

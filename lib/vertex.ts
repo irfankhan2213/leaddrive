@@ -1,4 +1,5 @@
 import { VertexAI } from '@google-cloud/vertexai';
+import { buildKeywordGenerationPrompt, buildLeadAnalysisPrompt } from '@/lib/ai-prompts';
 import type { AgenticStrategy, CampaignInput, DemoQuality, DigitalSignal, Lead } from '@/lib/types';
 import path from 'path';
 import fs from 'fs';
@@ -8,6 +9,7 @@ interface VertexConfig {
   location?: string;
   model?: string;
   enableGrounding?: boolean;
+  learnedGuidance?: string;
 }
 
 function resolveGcpCredentials() {
@@ -155,11 +157,12 @@ function extractJsonFromResponse<T = unknown>(text: string): T {
 
 export async function generateVertexCampaignKeywords(
   input: CampaignInput,
-  config?: VertexConfig
+  config?: VertexConfig,
+  learnedGuidance?: string
 ): Promise<string[]> {
   try {
     const vertex = getVertexAIClient(config);
-    const modelName = config?.model || process.env.VERTEX_AI_MODEL || 'gemini-3.7-flash';
+    const modelName = config?.model || process.env.VERTEX_AI_MODEL || 'gemini-2.5-flash';
     const enableGrounding = config?.enableGrounding ?? (process.env.VERTEX_SEARCH_GROUNDING !== 'false');
 
     const generativeModel = vertex.getGenerativeModel({
@@ -174,16 +177,15 @@ export async function generateVertexCampaignKeywords(
       tools: enableGrounding ? ([{ googleSearch: {} }] as any) : undefined
     });
 
-    const prompt = `You are a world-class B2B Prospecting & Search Intelligence Engine.
-Analyze the target audience and locations below, and generate 12 to 18 highly specific, high-intent Google Maps & Web search query variations to discover business prospects that need digital modernizations.
-
-TARGET CRITERIA:
-- Audience / ICP: "${input.audience}"
-- Location(s): "${input.locations}"
-- Target Strategy: High commercial intent, verified local listings, directories, and niche specializations.
-
-CRITICAL: Return ONLY a valid JSON array of search strings. Do not include markdown preamble. Example:
-["HVAC emergency repair Austin TX", "commercial roofing contractors Travis County", "residential air conditioning installation near Austin"]`;
+    const prompt = buildKeywordGenerationPrompt({
+      audience: input.audience,
+      locations: input.locations,
+      source: input.source,
+      learnedGuidance: learnedGuidance ?? config?.learnedGuidance,
+      minQueries: 12,
+      maxQueries: 18,
+      strategyLabel: 'High commercial intent, verified local listings, directories, and niche specializations.'
+    });
 
     const result = await generativeModel.generateContent(prompt);
     const response = result.response;
@@ -212,11 +214,12 @@ export async function analyzeLeadWithVertex(
   weakness: string;
   qualification_reason: string;
   signals: DigitalSignal[];
+  outreach_subject?: string;
   outreach_body?: string;
 }> {
   try {
     const vertex = getVertexAIClient(config);
-    const modelName = config?.model || process.env.VERTEX_AI_MODEL || 'gemini-3.7-flash';
+    const modelName = config?.model || process.env.VERTEX_AI_MODEL || 'gemini-2.5-flash';
     const enableGrounding = config?.enableGrounding ?? (process.env.VERTEX_SEARCH_GROUNDING !== 'false');
 
     const generativeModel = vertex.getGenerativeModel({
@@ -231,27 +234,7 @@ export async function analyzeLeadWithVertex(
       tools: enableGrounding ? ([{ googleSearch: {} }] as any) : undefined
     });
 
-    const existingSignals = lead.signals.map((s) => `${s.label}: ${s.value}`).join(', ');
-
-    const prompt = `You are an elite B2B Sales & Digital Audit Specialist on Google Cloud Vertex AI.
-Perform an in-depth conversion audit on this business prospect and identify exact conversion leaks.
-
-PROSPECT DATA:
-- Company Name: "${lead.company_name}"
-- Website: "${lead.website_url || 'No Website'}"
-- City: "${lead.city || 'Unknown'}"
-- Niche: "${lead.niche || 'Local Business'}"
-- Phone: "${lead.phone || 'Unknown'}"
-- Rating / Reviews: ${lead.rating ? `${lead.rating}★ (${lead.reviews_count || 0} reviews)` : 'None'}
-- Existing Audit Signals: ${existingSignals || 'Standard audit'}
-
-EVALUATION RULES:
-1. "fit_score": Integer 0-100 indicating conversion likelihood for a web/AI modernisation agency pitch.
-2. "weakness": A razor-sharp, highly specific conversion leak (e.g. "Lacks 1-click booking tool, losing high-intent mobile visitors to local competitors").
-3. "qualification_reason": Concise 1-sentence sales justification for reaching out.
-4. "signals": Array of 3 to 4 digital signals with "severity" ('positive'|'warning'|'critical') and concise "label" and "value".
-
-CRITICAL: Return ONLY a valid JSON object with keys: "fit_score", "weakness", "qualification_reason", "signals".`;
+    const prompt = buildLeadAnalysisPrompt(lead, { includeSignals: true });
 
     const result = await generativeModel.generateContent(prompt);
     const response = result.response;
@@ -266,6 +249,7 @@ CRITICAL: Return ONLY a valid JSON object with keys: "fit_score", "weakness", "q
       weakness?: string;
       qualification_reason?: string;
       signals?: Array<{ label?: string; value?: string; detail?: string; severity?: 'positive' | 'warning' | 'critical' }>;
+      outreach_subject?: string;
       outreach_body?: string;
     }>(text);
 
@@ -280,6 +264,7 @@ CRITICAL: Return ONLY a valid JSON object with keys: "fit_score", "weakness", "q
             severity: s.severity || 'warning'
           }))
         : lead.signals,
+      outreach_subject: parsed.outreach_subject,
       outreach_body: parsed.outreach_body
     };
   } catch (err) {
