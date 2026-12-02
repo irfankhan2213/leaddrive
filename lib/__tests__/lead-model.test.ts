@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { Lead, OutreachEvent } from '../types';
+import type { Lead, LeadModelState, OutreachEvent } from '../types';
 import type * as LeadModelModule from '../lead-model';
 
 const {
   buildLearnedSearchGuidance,
   createEmptyLeadModel,
   extractLeadFeatures,
+  isLocalPythonTrainerAvailable,
   LEAD_FEATURE_NAMES,
   loadUserLeadModel,
   predictLeadQuality,
@@ -15,6 +16,7 @@ const {
   saveUserLeadModel,
   toLeadModelSummary,
   trainLeadModel,
+  tryRunLocalPythonTrainer,
 } = (await import(new URL('../lead-model.ts', import.meta.url).href)) as typeof LeadModelModule;
 
 function makeLead(overrides: Partial<Lead> & { id: string }): Lead {
@@ -491,4 +493,125 @@ test('loadUserLeadModel, saveUserLeadModel, and retrainUserLeadModel handle miss
   assert.equal(reloaded.sampleCount, 3);
   assert.equal(reloaded.positiveCount, 2);
   assert.equal(reloaded.segmentStats.niche['law firms'].wins, 2);
+});
+
+test('predictLeadQuality applies StandardScaler featureMeans/featureScales parity and surfaces trainer/metrics in summary and persistence', async () => {
+  const pythonLikeModel: LeadModelState = {
+    version: 1,
+    trainer: 'python-sklearn',
+    bias: 0.2,
+    weights: {
+      has_email: 1.5,
+      high_ticket_niche: 1.0,
+    },
+    featureMeans: {
+      has_email: 0.5,
+      high_ticket_niche: 0.5,
+    },
+    featureScales: {
+      has_email: 0.5,
+      high_ticket_niche: 0.5,
+    },
+    segmentStats: {
+      niche: {},
+      source: {},
+      city: {},
+      matched_keyword: {},
+      weakness: {},
+    },
+    baselineWinRate: 0.5,
+    sampleCount: 12,
+    positiveCount: 6,
+    accuracy: 0.9167,
+    metrics: {
+      modelFamily: 'LogisticRegression(L2,StandardScaler)',
+      rocAuc: 0.94,
+      f1: 0.91,
+      cvAccuracy: 0.9167,
+      brierScore: 0.08,
+      bestC: 1.0,
+    },
+    updatedAt: '2026-01-03T00:00:00.000Z',
+  };
+
+  // Lead with email (raw=1 -> z=+1) and high_ticket_niche (raw=1 -> z=+1)
+  // Expected logit = 0.2 + 1.5*(1-0.5)/0.5 + 1.0*(1-0.5)/0.5 = 2.7 -> sigmoid(2.7) ~= 0.937
+  const positiveLead = makeLead({
+    id: 'scaled-pos',
+    niche: 'Dental Clinics',
+    email: 'owner@dental.com',
+  });
+  const posPred = predictLeadQuality(positiveLead, pythonLikeModel);
+  const expectedPosProb = 1 / (1 + Math.exp(-2.7));
+  assert.ok(Math.abs(posPred.probability - expectedPosProb) < 0.001);
+
+  // Lead without email (raw=0 -> z=-1) and non-high-ticket niche (raw=0 -> z=-1)
+  // Expected logit = 0.2 + 1.5*(-1) + 1.0*(-1) = -2.3 -> sigmoid(-2.3) ~= 0.0911
+  const negativeLead = makeLead({
+    id: 'scaled-neg',
+    niche: 'Bakery',
+    email: '',
+  });
+  const negPred = predictLeadQuality(negativeLead, pythonLikeModel);
+  const expectedNegProb = 1 / (1 + Math.exp(2.3));
+  assert.ok(Math.abs(negPred.probability - expectedNegProb) < 0.001);
+
+  const summary = toLeadModelSummary(pythonLikeModel);
+  assert.equal(summary.trainer, 'python-sklearn');
+  assert.equal(summary.metrics?.rocAuc, 0.94);
+  assert.equal(summary.metrics?.f1, 0.91);
+
+  // Verify persistence round-trips trainer, featureMeans, featureScales, and metrics
+  let storedRow: Record<string, unknown> | null = null;
+  const memoryClient = {
+    from() {
+      return {
+        async upsert(row: Record<string, unknown>) {
+          storedRow = row;
+          return { error: null };
+        },
+        select() {
+          return {
+            eq() {
+              return {
+                async maybeSingle() {
+                  return { data: storedRow, error: null };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  } as unknown as SupabaseClient;
+
+  const ok = await saveUserLeadModel('user-scaled', pythonLikeModel, memoryClient);
+  assert.equal(ok, true);
+  const loaded = await loadUserLeadModel('user-scaled', memoryClient);
+  assert.equal(loaded.trainer, 'python-sklearn');
+  assert.equal(loaded.featureMeans?.has_email, 0.5);
+  assert.equal(loaded.featureScales?.has_email, 0.5);
+  assert.equal(loaded.metrics?.rocAuc, 0.94);
+});
+
+test('isLocalPythonTrainerAvailable and tryRunLocalPythonTrainer respect VERCEL/FORCE_TS_LEAD_MODEL opt-outs and fall back cleanly', async () => {
+  const prevVercel = process.env.VERCEL;
+  const prevForce = process.env.FORCE_TS_LEAD_MODEL;
+  try {
+    process.env.FORCE_TS_LEAD_MODEL = '1';
+    assert.equal(isLocalPythonTrainerAvailable(), false);
+    const forcedOff = await tryRunLocalPythonTrainer([makeLead({ id: 'fb-1', hot_rating: 'hot' })], []);
+    assert.equal(forcedOff, null);
+
+    delete process.env.FORCE_TS_LEAD_MODEL;
+    process.env.VERCEL = '1';
+    assert.equal(isLocalPythonTrainerAvailable(), false);
+    const vercelOff = await tryRunLocalPythonTrainer([makeLead({ id: 'fb-2', hot_rating: 'hot' })], []);
+    assert.equal(vercelOff, null);
+  } finally {
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevForce === undefined) delete process.env.FORCE_TS_LEAD_MODEL;
+    else process.env.FORCE_TS_LEAD_MODEL = prevForce;
+  }
 });

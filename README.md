@@ -170,6 +170,17 @@ All routes below require an authenticated session (Supabase cookie), except the 
 
 ---
 
+## 🧠 Hybrid Lead Intelligence & ML Pipeline
+
+LeadDrive learns from your `hot`/`warm`/`cold` lead ratings and real outreach outcomes (`opened`, `clicked`, `replied`, `converted`, `unsubscribed`) using a hybrid Python + TypeScript architecture:
+
+- **Local Cross-Validated Training (`scikit-learn`)**: Run `pnpm ml:setup` once to create `ml/.venv` with `numpy` and `scikit-learn`, and `pnpm ml:train` to train a `StandardScaler` + `LogisticRegression` model via `StratifiedKFold` cross-validation (benchmarking `GradientBoostingClassifier` when 20+ samples exist) and sync learned weights, scaler stats, segment win-rates, and validation metrics (`ROC-AUC`, `F1`, `CV Accuracy`, `Brier Score`) to Supabase `public.lead_models`.
+- **Automatic Local / Serverless Fallback**: On local machines with `ml/.venv` present, `POST /api/lead-model` (and automatic retraining on lead updates) delegates to `ml/train_lead_model.py --stdin`. On Vercel serverless deployments (or when Python/`scikit-learn` is unavailable), retraining falls back seamlessly to the pure-TypeScript L2-regularized trainer (`ts-online`).
+- **Zero-Cold-Start Inference**: Scoring (`predictLeadQuality`) runs in pure TypeScript across both environments, applying `StandardScaler` normalization (`(x - mean) / scale`) whenever Python-trained scaler parameters are stored.
+- **Offline Dataset Export**: `GET /api/lead-model?format=dataset` exports your user-scoped `{ leads, events }` dataset for local training or inspection; run `pnpm ml:test` to verify the Python training suite.
+
+---
+
 ## 📄 License & Credits
 
 Built with ❤️ by the LeadDrive team using Next.js, Supabase, Tailwind CSS, Google Gemini, Anthropic Claude, and Vercel v0.

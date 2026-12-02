@@ -4,10 +4,12 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   Brain,
+  Cpu,
   Flame,
   Loader2,
   RefreshCw,
   Sparkles,
+  Terminal,
   TrendingDown,
   TrendingUp
 } from 'lucide-react';
@@ -63,6 +65,7 @@ function InsightChips({
 
 export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePanelProps) {
   const [model, setModel] = useState<LeadModelSummary | null>(null);
+  const [localPythonAvailable, setLocalPythonAvailable] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(true);
   const [retraining, setRetraining] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -71,9 +74,16 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
     setError(null);
     try {
       const res = await fetch('/api/lead-model');
-      const data = (await res.json()) as { model?: LeadModelSummary; error?: string };
+      const data = (await res.json()) as {
+        model?: LeadModelSummary;
+        localPythonAvailable?: boolean;
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error || 'Failed to load lead intelligence model.');
       setModel(data.model || null);
+      if (typeof data.localPythonAvailable === 'boolean') {
+        setLocalPythonAvailable(data.localPythonAvailable);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load lead intelligence.');
     } finally {
@@ -90,9 +100,16 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
     setError(null);
     try {
       const res = await fetch('/api/lead-model', { method: 'POST' });
-      const data = (await res.json()) as { model?: LeadModelSummary; error?: string };
+      const data = (await res.json()) as {
+        model?: LeadModelSummary;
+        localPythonAvailable?: boolean;
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error || 'Failed to retrain model.');
       if (data.model) setModel(data.model);
+      if (typeof data.localPythonAvailable === 'boolean') {
+        setLocalPythonAvailable(data.localPythonAvailable);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to retrain model.');
     } finally {
@@ -114,6 +131,16 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
   const withDemoPct = demoLift ? Math.round(demoLift.withDemoWinRate * 100) : 0;
   const withoutDemoPct = demoLift ? Math.round(demoLift.withoutDemoWinRate * 100) : 0;
   const demoDeltaPct = withDemoPct - withoutDemoPct;
+  const isPythonTrainer = model?.trainer === 'python-sklearn';
+  const metrics = model?.metrics;
+  const hasValidationMetrics = Boolean(
+    metrics &&
+      (typeof metrics.rocAuc === 'number' ||
+        typeof metrics.f1 === 'number' ||
+        typeof metrics.cvAccuracy === 'number' ||
+        typeof metrics.brierScore === 'number' ||
+        typeof metrics.gbmBenchmarkAuc === 'number')
+  );
 
   return (
     <div className="panel p-6 space-y-5">
@@ -143,6 +170,21 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
                     className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${calibrationMeta.cls}`}
                   >
                     {calibrationMeta.label}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${
+                      isPythonTrainer
+                        ? 'bg-blue-50 text-blue-700 border-blue-200'
+                        : 'bg-slate-100 text-slate-700 border-slate-200'
+                    }`}
+                    title={
+                      isPythonTrainer
+                        ? 'Trained using Python scikit-learn cross-validated pipeline'
+                        : 'Trained using built-in online TypeScript logistic regression'
+                    }
+                  >
+                    <Cpu className="w-2.5 h-2.5" />
+                    <span>{isPythonTrainer ? 'Python scikit-learn' : 'Online TS'}</span>
                   </span>
                 </>
               )}
@@ -241,6 +283,64 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
               <div className="text-[11px] font-medium text-gray-500">Auto-updates on ratings</div>
             </div>
           </div>
+
+          {hasValidationMetrics && metrics && (
+            <div className="p-3.5 rounded-2xl bg-indigo-50/50 border border-indigo-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-700">
+                  Cross-Validated Model Metrics
+                </div>
+                <div className="text-xs text-gray-600 font-medium mt-0.5">
+                  Engine: <span className="font-bold text-gray-800">{metrics.modelFamily}</span>
+                  {typeof metrics.bestC === 'number' && (
+                    <span className="text-gray-400 ml-1.5">(C={metrics.bestC})</span>
+                  )}
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                {typeof metrics.rocAuc === 'number' && (
+                  <div className="px-2.5 py-1 rounded-xl bg-white border border-indigo-100 text-xs">
+                    <span className="text-gray-500 font-semibold">ROC-AUC: </span>
+                    <span className="font-extrabold text-indigo-900 tabular-nums">
+                      {metrics.rocAuc.toFixed(2)}
+                    </span>
+                  </div>
+                )}
+                {typeof metrics.f1 === 'number' && (
+                  <div className="px-2.5 py-1 rounded-xl bg-white border border-indigo-100 text-xs">
+                    <span className="text-gray-500 font-semibold">F1: </span>
+                    <span className="font-extrabold text-indigo-900 tabular-nums">
+                      {metrics.f1.toFixed(2)}
+                    </span>
+                  </div>
+                )}
+                {typeof metrics.cvAccuracy === 'number' && (
+                  <div className="px-2.5 py-1 rounded-xl bg-white border border-indigo-100 text-xs">
+                    <span className="text-gray-500 font-semibold">CV Acc: </span>
+                    <span className="font-extrabold text-indigo-900 tabular-nums">
+                      {Math.round(metrics.cvAccuracy * 100)}%
+                    </span>
+                  </div>
+                )}
+                {typeof metrics.brierScore === 'number' && (
+                  <div className="px-2.5 py-1 rounded-xl bg-white border border-gray-200 text-xs">
+                    <span className="text-gray-500 font-semibold">Brier: </span>
+                    <span className="font-extrabold text-gray-800 tabular-nums">
+                      {metrics.brierScore.toFixed(3)}
+                    </span>
+                  </div>
+                )}
+                {typeof metrics.gbmBenchmarkAuc === 'number' && (
+                  <div className="px-2.5 py-1 rounded-xl bg-white border border-gray-200 text-xs">
+                    <span className="text-gray-500 font-semibold">GBM AUC: </span>
+                    <span className="font-extrabold text-gray-800 tabular-nums">
+                      {metrics.gbmBenchmarkAuc.toFixed(2)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {hasDemoLiftData && demoLift && (
             <div className="p-3.5 rounded-2xl bg-blue-50/50 border border-blue-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -372,6 +472,21 @@ export function LeadIntelligencePanel({ refreshTrigger = 0 }: LeadIntelligencePa
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {!loading && model?.trainer !== 'python-sklearn' && (
+        <div className="pt-3 border-t border-gray-100 flex items-center gap-2 text-[11px] text-gray-500">
+          <Terminal className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
+          <span>
+            {localPythonAvailable
+              ? 'Local Python trainer is available — click Retrain Model or run '
+              : 'Tip: Run '}
+            <code className="font-mono text-[10px] font-bold text-gray-700 bg-gray-100 px-1.5 py-0.5 rounded">
+              pnpm ml:train
+            </code>
+            {' locally to fit a cross-validated scikit-learn model and sync weights straight to Supabase.'}
+          </span>
         </div>
       )}
     </div>

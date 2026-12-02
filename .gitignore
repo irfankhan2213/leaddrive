@@ -17,3 +17,9 @@ tsconfig.tsbuildinfo
 # macOS duplicate-file artifacts
 ** 2.ts
 ** 2.tsx
+
+# Python ML virtualenv & artifacts
+ml/.venv
+ml/__pycache__/
+*.pyc
+ml/artifacts/

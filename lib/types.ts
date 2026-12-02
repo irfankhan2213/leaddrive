@@ -220,6 +220,18 @@ export type LeadModelSegmentKind = 'niche' | 'source' | 'city' | 'matched_keywor
 
 export type LeadModelCalibrationStage = 'cold_start' | 'warming' | 'calibrated';
 
+export type LeadModelTrainer = 'python-sklearn' | 'ts-online';
+
+export interface LeadModelMetrics {
+  modelFamily: string;
+  rocAuc?: number;
+  f1?: number;
+  cvAccuracy?: number;
+  brierScore?: number;
+  bestC?: number;
+  gbmBenchmarkAuc?: number;
+}
+
 export interface LeadModelDemoLift {
   withDemoWinRate: number;
   withoutDemoWinRate: number;
@@ -262,14 +274,18 @@ export interface LearnedSearchGuidance {
 
 export interface LeadModelState {
   version: number;
+  trainer?: LeadModelTrainer;
   bias: number;
   weights: Record<string, number>;
+  featureMeans?: Record<string, number>;
+  featureScales?: Record<string, number>;
   segmentStats: LeadModelSegmentStats;
   baselineWinRate: number;
   sampleCount: number;
   positiveCount: number;
   accuracy: number;
   demoLift?: LeadModelDemoLift;
+  metrics?: LeadModelMetrics;
   updatedAt: string;
 }
 
@@ -280,7 +296,9 @@ export interface LeadModelSummary {
   baselineWinRate: number;
   isTrained: boolean;
   calibrationStage: LeadModelCalibrationStage;
+  trainer?: LeadModelTrainer;
   demoLift?: LeadModelDemoLift;
+  metrics?: LeadModelMetrics;
   updatedAt: string;
   topPositiveDrivers: LeadModelFeatureWeight[];
   topNegativeDrivers: LeadModelFeatureWeight[];

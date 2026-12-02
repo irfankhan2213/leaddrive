@@ -9,7 +9,10 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "test": "node --experimental-strip-types --test lib/__tests__/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "ml:setup": "uv venv ml/.venv && uv pip install --python ml/.venv/bin/python -r ml/requirements.txt",
+    "ml:train": "ml/.venv/bin/python ml/train_lead_model.py --all-users",
+    "ml:test": "ml/.venv/bin/python -m unittest discover -s ml -p 'test_*.py'"
   },
   "dependencies": {
     "@google-cloud/bigquery": "^9.0.2",

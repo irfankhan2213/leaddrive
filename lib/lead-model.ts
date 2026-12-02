@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   DigitalSignal,
@@ -6,10 +9,12 @@ import type {
   LeadModelDemoLift,
   LeadModelFeatureWeight,
   LeadModelInsight,
+  LeadModelMetrics,
   LeadModelSegmentKind,
   LeadModelSegmentStats,
   LeadModelState,
   LeadModelSummary,
+  LeadModelTrainer,
   LearnedSearchGuidance,
   OutreachEvent,
 } from '@/lib/types';
@@ -562,6 +567,7 @@ export function trainLeadModel(
 
   return {
     version: MODEL_VERSION,
+    trainer: 'ts-online',
     bias,
     weights,
     segmentStats,
@@ -570,6 +576,10 @@ export function trainLeadModel(
     positiveCount,
     accuracy,
     demoLift,
+    metrics: {
+      modelFamily: 'LogisticRegression(L2,TS)',
+      cvAccuracy: accuracy,
+    },
     updatedAt: new Date().toISOString(),
   };
 }
@@ -609,25 +619,36 @@ export function predictLeadQuality(lead: Partial<Lead>, model: LeadModelState): 
   const activeBias = isTrained ? model.bias : PRIOR_BIAS;
 
   const features = extractLeadFeatures(lead);
+  const hasScaler = Boolean(isTrained && model.featureMeans && model.featureScales);
   let z = activeBias;
 
   const reasonCandidates: Array<{ text: string; magnitude: number }> = [];
 
   for (const name of LEAD_FEATURE_NAMES) {
     const weight = activeWeights[name] ?? 0;
-    const value = features[name];
-    z += weight * value;
+    const rawValue = features[name];
+    let modelValue = rawValue;
+    if (hasScaler) {
+      const mean = model.featureMeans?.[name];
+      const scale = model.featureScales?.[name];
+      if (typeof mean === 'number' && Number.isFinite(mean)) {
+        const safeScale = typeof scale === 'number' && Number.isFinite(scale) && scale > 1e-8 ? scale : 1;
+        modelValue = (rawValue - mean) / safeScale;
+      }
+    }
+    z += weight * modelValue;
 
     const meta = FEATURE_META[name];
-    if (value >= 0.45 && Math.abs(weight) >= 0.15) {
+    const impactMagnitude = hasScaler ? Math.abs(weight * modelValue) : Math.abs(weight * rawValue);
+    if (rawValue >= 0.45 && Math.abs(weight) >= 0.15) {
       reasonCandidates.push({
         text: weight >= 0 ? meta.positiveWhenPresent : meta.negativeWhenPresent,
-        magnitude: Math.abs(weight * value),
+        magnitude: impactMagnitude,
       });
-    } else if (value < 0.2 && weight >= 0.3 && meta.penaltyWhenMissing) {
+    } else if (rawValue < 0.2 && weight >= 0.25 && meta.penaltyWhenMissing) {
       reasonCandidates.push({
         text: meta.penaltyWhenMissing,
-        magnitude: Math.abs(weight * 0.65),
+        magnitude: hasScaler ? Math.abs(weight * modelValue) : Math.abs(weight * 0.65),
       });
     }
   }
@@ -791,7 +812,9 @@ export function toLeadModelSummary(model: LeadModelState): LeadModelSummary {
     baselineWinRate: model.baselineWinRate,
     isTrained,
     calibrationStage: getCalibrationStage(model.sampleCount),
+    trainer: model.trainer ?? (isTrained ? 'ts-online' : undefined),
     demoLift: model.demoLift,
+    metrics: model.metrics,
     updatedAt: model.updatedAt,
     topPositiveDrivers,
     topNegativeDrivers,
@@ -817,12 +840,29 @@ async function getAdminSupabaseSafe(): Promise<SupabaseClient | null> {
   }
 }
 
+function parseFeatureNumberMap(raw: unknown): Record<string, number> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, number> = {};
+  let count = 0;
+  for (const name of LEAD_FEATURE_NAMES) {
+    const val = obj[name];
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      out[name] = val;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 function deserializeModelRow(row: Record<string, unknown>): LeadModelState {
   const rawWeights = (row.weights && typeof row.weights === 'object' ? row.weights : {}) as Record<string, unknown>;
   const nestedFeatures =
     rawWeights.features && typeof rawWeights.features === 'object'
       ? (rawWeights.features as Record<string, unknown>)
-      : rawWeights;
+      : rawWeights.weights && typeof rawWeights.weights === 'object'
+        ? (rawWeights.weights as Record<string, unknown>)
+        : rawWeights;
 
   const weights: Record<string, number> = {};
   for (const name of LEAD_FEATURE_NAMES) {
@@ -871,18 +911,48 @@ function deserializeModelRow(row: Record<string, unknown>): LeadModelState {
           withoutDemoCount: rawDemoLift.withoutDemoCount,
         }
       : undefined;
+
+  const trainer: LeadModelTrainer | undefined =
+    rawWeights.trainer === 'python-sklearn' || rawWeights.trainer === 'ts-online'
+      ? rawWeights.trainer
+      : undefined;
+  const featureMeans = parseFeatureNumberMap(rawWeights.featureMeans);
+  const featureScales = parseFeatureNumberMap(rawWeights.featureScales);
+  const rawMetrics =
+    rawWeights.metrics && typeof rawWeights.metrics === 'object'
+      ? (rawWeights.metrics as Record<string, unknown>)
+      : null;
+  const metrics: LeadModelMetrics | undefined =
+    rawMetrics && typeof rawMetrics.modelFamily === 'string'
+      ? {
+          modelFamily: rawMetrics.modelFamily,
+          ...(typeof rawMetrics.rocAuc === 'number' ? { rocAuc: rawMetrics.rocAuc } : {}),
+          ...(typeof rawMetrics.f1 === 'number' ? { f1: rawMetrics.f1 } : {}),
+          ...(typeof rawMetrics.cvAccuracy === 'number' ? { cvAccuracy: rawMetrics.cvAccuracy } : {}),
+          ...(typeof rawMetrics.brierScore === 'number' ? { brierScore: rawMetrics.brierScore } : {}),
+          ...(typeof rawMetrics.bestC === 'number' ? { bestC: rawMetrics.bestC } : {}),
+          ...(typeof rawMetrics.gbmBenchmarkAuc === 'number'
+            ? { gbmBenchmarkAuc: rawMetrics.gbmBenchmarkAuc }
+            : {}),
+        }
+      : undefined;
+
   const updatedAt = typeof row.updated_at === 'string' ? row.updated_at : new Date().toISOString();
 
   return {
     version,
+    ...(trainer ? { trainer } : {}),
     bias,
     weights,
+    ...(featureMeans ? { featureMeans } : {}),
+    ...(featureScales ? { featureScales } : {}),
     segmentStats,
     baselineWinRate,
     sampleCount,
     positiveCount,
     accuracy,
     demoLift,
+    ...(metrics ? { metrics } : {}),
     updatedAt,
   };
 }
@@ -949,6 +1019,10 @@ export async function saveUserLeadModel(
         baselineWinRate: model.baselineWinRate,
         positiveCount: model.positiveCount,
         demoLift: model.demoLift,
+        ...(model.trainer ? { trainer: model.trainer } : {}),
+        ...(model.featureMeans ? { featureMeans: model.featureMeans } : {}),
+        ...(model.featureScales ? { featureScales: model.featureScales } : {}),
+        ...(model.metrics ? { metrics: model.metrics } : {}),
         features: model.weights,
       },
       segment_stats: model.segmentStats,
@@ -977,9 +1051,95 @@ export async function saveUserLeadModel(
   }
 }
 
+function getPythonTrainerPaths() {
+  const root = process.cwd();
+  const scriptPath = path.resolve(root, 'ml', 'train_lead_model.py');
+  const venvUnix = path.resolve(root, 'ml', '.venv', 'bin', 'python');
+  const venvWin = path.resolve(root, 'ml', '.venv', 'Scripts', 'python.exe');
+  const pythonBin = fs.existsSync(venvUnix) ? venvUnix : fs.existsSync(venvWin) ? venvWin : 'python3';
+  return { scriptPath, pythonBin };
+}
+
+/**
+ * Returns true when running in a non-serverless environment with the local
+ * Python training script present and TypeScript-only override disabled.
+ */
+export function isLocalPythonTrainerAvailable(): boolean {
+  if (process.env.VERCEL || process.env.FORCE_TS_LEAD_MODEL === '1') {
+    return false;
+  }
+  const { scriptPath } = getPythonTrainerPaths();
+  return fs.existsSync(scriptPath);
+}
+
+/**
+ * Attempts to train the lead model using the local Python scikit-learn script
+ * via stdin/stdout JSON. Returns null gracefully if disabled, on Vercel, or
+ * if Python/scikit-learn is unavailable or fails.
+ */
+export async function tryRunLocalPythonTrainer(
+  leads: Partial<Lead>[],
+  events: Partial<OutreachEvent>[] = []
+): Promise<LeadModelState | null> {
+  if (!isLocalPythonTrainerAvailable()) {
+    return null;
+  }
+
+  const { scriptPath, pythonBin } = getPythonTrainerPaths();
+  const payload = JSON.stringify({ leads, events });
+
+  return new Promise<LeadModelState | null>((resolve) => {
+    try {
+      const child = execFile(
+        pythonBin,
+        [scriptPath, '--stdin'],
+        { timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
+        (err, stdout) => {
+          if (err || !stdout) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(stdout) as Partial<LeadModelState>;
+            if (
+              parsed &&
+              typeof parsed === 'object' &&
+              parsed.trainer === 'python-sklearn' &&
+              typeof parsed.sampleCount === 'number' &&
+              parsed.weights &&
+              typeof parsed.weights === 'object' &&
+              parsed.segmentStats &&
+              typeof parsed.segmentStats === 'object'
+            ) {
+              resolve(parsed as LeadModelState);
+              return;
+            }
+          } catch {
+            // Fall back to TS online trainer on malformed output
+          }
+          resolve(null);
+        }
+      );
+
+      if (child.stdin) {
+        child.stdin.on('error', () => {
+          // Ignore EPIPE if subprocess exited immediately (e.g. missing sklearn)
+        });
+        child.stdin.end(payload);
+      } else {
+        resolve(null);
+      }
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 /**
  * Retrains a user's LeadModelState from their stored `leads` and
- * `outreach_events`, persists it best-effort, and returns the updated model.
+ * `outreach_events`, preferring local Python scikit-learn when available
+ * and falling back to pure TypeScript logistic regression, then persists
+ * best-effort.
  */
 export async function retrainUserLeadModel(
   supabase: SupabaseClient,
@@ -1028,7 +1188,8 @@ export async function retrainUserLeadModel(
     }
   }
 
-  const model = trainLeadModel(leads, events);
+  const pythonModel = await tryRunLocalPythonTrainer(leads, events);
+  const model = pythonModel ?? trainLeadModel(leads, events);
   await saveUserLeadModel(userId, model, supabase);
   return model;
 }
