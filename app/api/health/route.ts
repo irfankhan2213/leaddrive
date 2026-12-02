@@ -43,7 +43,7 @@ export async function GET(req: Request) {
     },
     v0: {
       configured: Boolean(process.env.V0_API_KEY),
-      model: process.env.V0_MODEL || 'v0-mini',
+      model: process.env.V0_MODEL || 'v0-pro',
       ok: null as boolean | null,
       error: null as string | null
     }

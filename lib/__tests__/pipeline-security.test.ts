@@ -9,6 +9,7 @@ import type { inspectWebsite as InspectWebsiteFn } from '../website';
 import type { buildDemoPrompt as BuildDemoPromptFn, parseProspects as ParseProspectsFn } from '../pipeline';
 import type * as AiPromptsMod from '../ai-prompts';
 import type * as DiscoveryMod from '../discovery';
+import type * as V0Mod from '../v0';
 import type { AppSettings, CampaignInput, Lead } from '../types';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -57,6 +58,7 @@ const {
   discoverGoogleMapsProspects,
   discoverInstagramProspects
 } = (await import(new URL('../discovery.ts', import.meta.url).href)) as typeof DiscoveryMod;
+const { getV0ModelCandidates } = (await import(new URL('../v0.ts', import.meta.url).href)) as typeof V0Mod;
 
 function makeInput(sourcePayload: string, overrides: Partial<CampaignInput> = {}): CampaignInput {
   return {
@@ -417,4 +419,67 @@ test('dedupeProspects removes duplicates and prioritizes leads with contact info
     deduped.map((p) => p.company_name),
     ['Email Co', 'Phone Co', 'No Contact Co']
   );
+});
+
+test('getV0ModelCandidates prioritizes configured Sol/Pro model and deduplicates fallbacks', () => {
+  assert.deepEqual(getV0ModelCandidates('high', 'openai/gpt-6.2-sol'), [
+    'openai/gpt-6.2-sol',
+    'v0-pro',
+    'v0-max',
+    'v0-max-fast',
+    'v0-mini'
+  ]);
+  assert.deepEqual(getV0ModelCandidates('high', 'v0-pro'), [
+    'v0-pro',
+    'v0-max',
+    'v0-max-fast',
+    'v0-mini'
+  ]);
+  assert.deepEqual(getV0ModelCandidates('low', 'v0-mini'), [
+    'v0-mini',
+    'v0-pro',
+    'v0-max-fast'
+  ]);
+  assert.deepEqual(getV0ModelCandidates('low'), ['v0-pro', 'v0-mini', 'v0-max-fast']);
+});
+
+test('buildDemoPrompt produces non-duplicated business-tailored prompts without generic clichés', () => {
+  const lead: Lead = {
+    id: '33333333-3333-4333-8333-333333333333',
+    company_name: 'Hill Country Plumbing',
+    niche: 'Emergency Plumbing',
+    source: 'google_maps',
+    website_url: 'https://hillcountryplumbing.example.org',
+    city: 'Austin, TX',
+    phone: '+1 512-555-0144',
+    address: '900 Barton Springs Rd, Austin, TX',
+    rating: 4.7,
+    reviews_count: 142,
+    status: 'qualified',
+    fit_score: 86,
+    weakness: 'No instant emergency dispatch quote form on mobile',
+    qualification_reason: 'Strong local reviews without fast booking flow',
+    signals: [
+      { label: 'Conversion CTA', value: 'No obvious booking CTA', severity: 'critical' }
+    ],
+    demo_type: 'website',
+    demo_prompt: '',
+    outreach_subject: 'Quick idea',
+    outreach_body: 'Hi',
+    opens: 0,
+    clicks: 0,
+    replies: 0,
+    created_at: '2026-01-01T00:00:00.000Z'
+  };
+
+  const prompt = buildDemoPrompt(lead, 'high', { brandName: 'LeadDrive Studio' } as AppSettings);
+  assert.match(prompt, /tel:\+15125550144/);
+  assert.match(prompt, /inline SVG brand monogram/i);
+  assert.match(prompt, /'use client'/);
+  assert.match(prompt, /Before vs After/i);
+  assert.match(prompt, /44px\+/);
+  assert.match(prompt, /LeadDrive Studio/);
+  assert.doesNotMatch(prompt, /Silicon Valley agency|\+340% ROI|ultra-luxurious/i);
+  assert.equal(prompt.match(/PROSPECT FACTS:/g)?.length, 1);
+  assert.equal(prompt.match(/REQUIRED ARCHITECTURE:/g)?.length, 1);
 });

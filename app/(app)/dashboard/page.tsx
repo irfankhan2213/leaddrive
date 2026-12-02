@@ -297,7 +297,7 @@ export default function Home() {
   async function handleGenerateDemo(targetLead: Lead) {
     setDemoGeneratingId(targetLead.id);
     setNotice(null);
-    const demoQuality = settings.defaultDemoQuality || 'low';
+    const demoQuality = settings.defaultDemoQuality || 'high';
     try {
       const res = await fetch('/api/demos', {
         method: 'POST',
@@ -349,7 +349,7 @@ export default function Home() {
   async function handleAutoGenerateAllDemos() {
     const maxAutoDemos = Math.max(0, settings.maxAutoDemosPerCampaign ?? 3);
     const minDemoScore = settings.minDemoScore ?? 75;
-    const demoQuality = settings.defaultDemoQuality || 'low';
+    const demoQuality = settings.defaultDemoQuality || 'high';
 
     if (maxAutoDemos === 0) {
       setNotice({

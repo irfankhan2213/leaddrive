@@ -295,80 +295,73 @@ export function buildPipeline(
 
 export function buildDemoPrompt(lead: Lead, quality: DemoQuality = 'low', settings?: AppSettings): string {
   const demoTypeLabel = (lead.demo_type || 'website').replace('_', ' ');
-  const signalsList = Array.isArray(lead.signals)
-    ? lead.signals.map((signal) => `${signal.label}: ${signal.value.replace(/;/g, ',')}`).join(', ')
-    : 'None';
+  const niche = lead.niche || 'Local Services';
+  const city = lead.city || 'their service area';
+  const address = lead.address || city;
+  const phone = lead.phone?.trim();
+  const phoneHref = phone ? `tel:${phone.replace(/[^\d+]/g, '')}` : '#book';
+  const topSignals = Array.isArray(lead.signals)
+    ? lead.signals
+        .slice(0, quality === 'high' ? 5 : 3)
+        .map((signal) => `${signal.label}: ${signal.value.replace(/;/g, ',')}`)
+        .join(' | ')
+    : '';
 
   const nicheStyle = getNicheStyleGuidelines(lead.niche || lead.company_name);
   const ratingText =
     typeof lead.rating === 'number'
       ? `${lead.rating}/5 stars${typeof lead.reviews_count === 'number' ? ` (${lead.reviews_count} verified reviews)` : ''}`
-      : 'Not listed (do not invent fake star counts)';
-  const brandLine = settings?.brandName?.trim() ? `- Agency / Studio Brand: ${settings.brandName.trim()}\n` : '';
-  const customInstructionsLine = settings?.customInstructions?.trim()
-    ? `- Custom Agency Instructions: ${settings.customInstructions.trim()}\n`
-    : '';
+      : 'Not listed (do not invent fake star ratings or review counts)';
 
-  // LOW USAGE MODE (Fast, Clean, Cost-Efficient, Core Essentials)
-  if (quality === 'low') {
-    return `Build a clean, high-converting, responsive ${demoTypeLabel} landing page component for "${lead.company_name}" located in ${lead.city || 'their service area'}.
+  const factsLines = [
+    `- Business Name: ${lead.company_name}`,
+    `- Contact: ${lead.contact_name || 'Owner / Team'}`,
+    `- Industry / Niche: ${niche}`,
+    `- City / Market: ${city}`,
+    `- Address: ${address}`,
+    `- Phone: ${phone || 'Not listed (use online booking CTA)'}`,
+    `- Current Website: ${lead.website_url || 'None listed'}`,
+    `- Rating & Reviews: ${ratingText}`,
+    `- Primary Conversion Gap to Fix: "${lead.weakness}"`,
+    topSignals ? `- Key Audit Signals: ${topSignals}` : '',
+    settings?.brandName?.trim() ? `- Prepared By: ${settings.brandName.trim()}` : '',
+    settings?.customInstructions?.trim() ? `- Studio Instructions: ${settings.customInstructions.trim()}` : ''
+  ].filter(Boolean);
 
-TARGET PROSPECT INFORMATION:
-- Company Name: ${lead.company_name}
-- Decision Maker: ${lead.contact_name || 'Business Owner'}
-- Industry / Niche: ${lead.niche || 'High-Ticket Services'}
-- City / Market: ${lead.city || 'Local Market'}
-- Address: ${lead.address || lead.city || 'Local Service Area'}
-- Phone: ${lead.phone || 'Available on request'}
-- Current Website: ${lead.website_url || 'No existing website'}
-- Google Rating & Reviews: ${ratingText}
-- Specific Conversion Vulnerability to Fix: "${lead.weakness}"
-${brandLine}${customInstructionsLine}
-CORE SECTIONS TO BUILD:
-1. Navigation Bar: Sticky header with brand logo "${lead.company_name}", phone button (${lead.phone || 'Call Now'}), and "Book Consultation" CTA button.
-2. Hero Section: Direct value proposition tailored to ${lead.niche} in ${lead.city || 'the area'}, real trust badge (${typeof lead.rating === 'number' ? `${lead.rating}★ (${lead.reviews_count || 0} reviews)` : 'Trusted Local Provider'}), and primary booking CTA.
-3. Problem & Solution Banner: Explicitly addresses "${lead.weakness}" with a clear modern solution.
-4. Services & Pricing Grid: 3 core service packages with clear transparent pricing and direct booking CTA buttons.
-5. Interactive 1-Click Booking Widget: Interactive appointment scheduler / quote request form in the page.
-6. Testimonials & Social Proof: 2 realistic local review cards reflecting ${lead.city || 'the service area'}.
-7. Mobile Footer: Clean footer with real address (${lead.address || lead.city || 'Local Area'}), phone (${lead.phone || 'Contact Online'}), and quick booking button.
+  const trustStatCue =
+    typeof lead.rating === 'number'
+      ? `a verified local rating badge (${lead.rating} stars${typeof lead.reviews_count === 'number' ? ` across ${lead.reviews_count} reviews` : ''})`
+      : `a grounded local service guarantee badge for ${city}`;
 
-DESIGN SPECIFICATIONS:
-- Color Palette: ${nicheStyle.colorTheme}.
-- Code Standard: Return a clean, self-contained React + Next.js + Tailwind CSS component with Lucide icons.`;
-  }
+  const architectureLines =
+    quality === 'high'
+      ? [
+          `1. Sticky Header: Custom inline SVG brand monogram + "${lead.company_name}" wordmark, concise anchor links, click-to-call link (${phoneHref}), and high-contrast booking CTA.`,
+          `2. Benefit-Led Hero: Specific headline for ${niche} buyers in ${city}, ${trustStatCue}, primary booking CTA, and an interactive quick-quote summary card.`,
+          `3. Before vs After Conversion Comparison: Side-by-side comparison showing how this redesign directly fixes "${lead.weakness}".`,
+          `4. Tabbed Services & Realistic Pricing Matrix: 4 to 6 ${niche} packages with transparent market-appropriate pricing, deliverables, and direct booking triggers.`,
+          `5. Interactive Multi-Step Quote & Booking Calculator: Stateful React widget (service scope selector, property/project slider, preferred date & time slot, instant estimate + confirmation state).`,
+          `6. Local Testimonials & Objection-Handling FAQ Accordion: 3 realistic client reviews from ${city} (no fabricated ROI percentages) and 4-5 expandable FAQ items.`,
+          `7. Footer & Mobile Sticky Action Bar: Full contact/address block (${address}) plus a fixed mobile bottom bar with 44px+ tap targets (min-h-[44px]) for 1-tap call and booking.`
+        ]
+      : [
+          `1. Sticky Header: Custom inline SVG brand monogram + "${lead.company_name}" name, click-to-call button (${phoneHref}), and booking CTA.`,
+          `2. Benefit-Led Hero: Clear headline for ${niche} clients in ${city}, ${trustStatCue}, and primary booking CTA.`,
+          `3. Before vs After Comparison Block: Directly explains how the new flow resolves "${lead.weakness}".`,
+          `4. Services & Realistic Pricing Grid: 3 core ${niche} packages with believable local pricing and direct booking triggers.`,
+          `5. Interactive Multi-Step Booking / Quote Widget: Stateful React calculator & appointment request form (service -> estimate -> confirm).`,
+          `6. Local Testimonials & FAQ Accordion: 2 realistic ${city} customer reviews and 3 expandable FAQ items.`,
+          `7. Footer & Mobile Sticky Action Bar: Address (${address}), phone, and fixed bottom mobile bar with 44px+ tap targets (min-h-[44px]).`
+        ];
 
-  // HIGH USAGE MODE (Ultra High-End, Luxury Glassmorphism, Advanced Interactive Components, Flagship Agency Quality)
-  return `Build a world-class, ultra-luxurious, state-of-the-art flagship web application and ${demoTypeLabel} component for "${lead.company_name}" in ${lead.city || 'their primary market'}. This must look like an award-winning site designed by a top Silicon Valley agency.
+  const sections = [
+    `Build an authentic, high-converting ${demoTypeLabel} redesign for "${lead.company_name}", a real ${niche} business serving ${city}. Ground every headline, service, and price in realistic local trade standards — avoid generic SaaS buzzwords or fake ROI metrics.`,
+    `PROSPECT FACTS:\n${factsLines.join('\n')}`,
+    `REQUIRED ARCHITECTURE:\n${architectureLines.join('\n')}`,
+    `DESIGN & TSX STANDARDS:\n- Palette: ${nicheStyle.colorTheme} with clean high-contrast typography and crisp surface hierarchy.\n- Assets: Zero external placeholder images; use the custom inline SVG monogram, typography, and Lucide icons.\n- Code: Include 'use client' at the top if using React hooks, export a single default React + Tailwind CSS component using 'lucide-react', and emit 100% valid TSX with zero stray semicolons inside JSX tags or style objects.`
+  ];
 
-TARGET PROSPECT INTELLIGENCE:
-- Company Name: ${lead.company_name}
-- Decision Maker: ${lead.contact_name || 'Business Owner'}
-- Industry / Niche: ${lead.niche || 'High-Ticket Services'}
-- City / Market: ${lead.city || 'Local Market'}
-- Street Address: ${lead.address || lead.city || 'Local Service Area'}
-- Direct Phone: ${lead.phone || 'Available on request'}
-- Existing Website: ${lead.website_url || 'No existing website'}
-- Verified Rating & Reviews: ${ratingText}
-- Critical Digital Vulnerability to Solve: "${lead.weakness}"
-- Lead Qualification Reason: "${lead.qualification_reason}"
-- Audit Signals & Social Data: ${signalsList}
-${brandLine}${customInstructionsLine}
-HIGH-END ARCHITECTURE & ADVANCED INTERACTIVE FEATURES:
-1. Luxury Glassmorphism Header: Sticky translucent glassmorphic nav (backdrop-blur-xl bg-white/80 dark:bg-slate-900/80 border-b border-gray-200/60), brand monogram logo, interactive navigation links with hover capsules, live status badge ("⚡ Accepting New Appointments in ${lead.city || 'Your Area'}"), phone quick-call (${lead.phone || 'Direct Call'}), and glowing "Book VIP Consultation" CTA.
-2. High-Impact Hero Showcase: Dynamic hero section with subtle gradient glow, animated trust pills, high-conversion headline targeting high-value ${lead.niche} clients in ${lead.city || 'the area'}, ${typeof lead.rating === 'number' ? `verified rating card (${lead.rating}★ over ${lead.reviews_count || 0} verified local reviews)` : 'verified local trust card'}, instant interactive 3-question quick consultation launcher, and live consultation preview card.
-3. Deep Problem & Transformation Showcase: Interactive Before-vs-After comparison module directly showcasing how "${lead.company_name}" eradicates "${lead.weakness}" with streamlined modern client onboarding.
-4. Interactive Multi-Step Instant Quote & Cost Calculator: Stateful interactive widget with dynamic sliders (project size, service tier, turnaround time) calculating realistic estimated investment and 1-click booking locked-in rate.
-5. Interactive Tabbed Capability & Service Matrix: 6 comprehensive, deeply detailed service packages with expandable feature checklists, deliverables, turnaround times, guarantee badges, and instant booking modal triggers.
-6. Interactive Client Booking Calendar Drawer: Real-time interactive date & time slot picker with service selection, confirmation step, and calendar sync cues.
-7. Verified Local Client Case Studies & Testimonials: 4 rich testimonial cards with star ratings, verified buyer badges from ${lead.city || 'the region'}, transformation metrics, and client avatar badges.
-8. Interactive FAQ with Search & Accordion: 5 rich expandable questions resolving client objections, payment terms, and scheduling guarantees.
-9. Floating Mobile Quick-Conversion Bar: Fixed bottom mobile dock with 1-tap call (${lead.phone || 'Call'}), instant SMS, and direct booking trigger for maximum mobile conversions.
-
-LUXURY DESIGN TOKENS & VISUAL POLISH:
-- Color Harmony: ${nicheStyle.colorTheme} paired with obsidian/slate dark-mode accents and luminous highlights.
-- Styling: Premium typography, glassmorphism cards, micro-borders (border border-white/20), subtle drop shadows (shadow-2xl shadow-blue-500/10), interactive hover micro-transitions (hover:-translate-y-1 transition-all duration-300).
-- Code Standard: Complete, self-contained React + Next.js + Tailwind CSS component using Lucide icons, full state interactivity, and rich realistic copy grounded in the prospect's real facts.`;
+  return sections.join('\n\n');
 }
 
 export function generateOutreachSubject(company: string, city?: string): string {

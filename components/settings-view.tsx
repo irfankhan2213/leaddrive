@@ -68,9 +68,12 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
   ];
 
   const v0Models = [
-    { value: 'v0-mini', label: 'v0 Mini (Recommended - Fast Live Site Generation)' },
-    { value: 'v0-pro', label: 'v0 Pro (Flagship High-Craft Layouts)' },
-    { value: 'v0-max-fast', label: 'v0 Max Fast (Sub-second Generation)' }
+    { value: 'v0-pro', label: 'v0 Pro — GPT Sol (Recommended · Codex Plan)' },
+    { value: 'openai/gpt-6.2-sol', label: 'GPT-6.2 Sol (Direct OpenAI/Codex Gateway)' },
+    { value: 'v0-max', label: 'v0 Max — GPT Astra (Flagship Complex Sites)' },
+    { value: 'v0-max-fast', label: 'v0 Max Fast (Low-Latency Builds)' },
+    { value: 'v0-mini', label: 'v0 Mini — GPT Luna (Fast Lightweight)' },
+    { value: 'custom', label: 'Custom v0 / Gateway Model ID (Enter Below)' }
   ];
 
   function handleSubmit(e: React.FormEvent) {
@@ -158,17 +161,52 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
             </div>
 
             <div>
-              <label className="label">v0 Generation Model</label>
+              <label className="label flex items-center justify-between">
+                <span>v0 Generation Model</span>
+                <span className="text-[10px] text-gray-400 font-mono">
+                  {form.v0Model || 'v0-pro'}
+                </span>
+              </label>
+              <div className="space-y-1.5">
+                <select
+                  value={v0Models.some((m) => m.value === form.v0Model) ? form.v0Model : 'custom'}
+                  onChange={(e) => {
+                    if (e.target.value !== 'custom') {
+                      setForm({ ...form, v0Model: e.target.value });
+                    }
+                  }}
+                  className="field text-xs font-semibold"
+                >
+                  {v0Models.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={form.v0Model || ''}
+                  onChange={(e) => setForm({ ...form, v0Model: e.target.value })}
+                  placeholder="e.g. v0-pro or openai/gpt-6.2-sol"
+                  className="field text-xs font-mono bg-gray-50 py-1.5"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="label">Default Demo Quality</label>
               <select
-                value={form.v0Model}
-                onChange={(e) => setForm({ ...form, v0Model: e.target.value })}
+                value={form.defaultDemoQuality || 'high'}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    defaultDemoQuality: e.target.value === 'low' ? 'low' : 'high'
+                  })
+                }
                 className="field text-xs font-semibold"
               >
-                {v0Models.map((m) => (
-                  <option key={m.value} value={m.value}>
-                    {m.label}
-                  </option>
-                ))}
+                <option value="high">High — Flagship Interactive Site (Recommended)</option>
+                <option value="low">Low — Fast Standard Landing Page</option>
               </select>
             </div>
 

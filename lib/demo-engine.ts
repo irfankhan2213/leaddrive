@@ -12,12 +12,12 @@ export async function createDemoForLead(
   lead: Lead,
   options: DemoEngineOptions
 ): Promise<V0DemoResult> {
-  const quality = options.quality || lead.demo_quality || options.settings?.defaultDemoQuality || 'low';
+  const quality = options.quality || lead.demo_quality || options.settings?.defaultDemoQuality || 'high';
 
   return createV0Demo(
     { ...lead, demo_provider: 'v0', demo_quality: quality },
     options.settings?.v0ApiKey || process.env.V0_API_KEY,
-    options.settings?.v0Model || (quality === 'high' ? 'v0-pro' : 'v0-mini'),
+    options.settings?.v0Model || process.env.V0_MODEL || (quality === 'high' ? 'v0-pro' : 'v0-mini'),
     quality,
     options.settings
   );

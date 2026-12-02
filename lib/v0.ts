@@ -267,79 +267,61 @@ export async function createV0Demo(
 
 function getSystemInstruction(quality: DemoQuality, settings?: AppSettings): string {
   const brandGuidance = settings?.brandName?.trim()
-    ? `\n- Prepared by agency brand "${settings.brandName.trim()}" — match their positioning subtly where appropriate without overshadowing the prospect's business.`
+    ? `\n- Prepared by "${settings.brandName.trim()}" — keep the prospect's business front and center.`
     : '';
   const customGuidance = settings?.customInstructions?.trim()
     ? `\n- Additional studio instructions: ${settings.customInstructions.trim()}`
     : '';
 
-  if (quality === 'high') {
-    return `You are v0 by Vercel. Generate an ultra-luxurious, award-winning, state-of-the-art flagship web application and high-converting landing page component in React + Next.js + Tailwind CSS.
+  const realismLevel =
+    quality === 'high'
+      ? 'Build an authentic, conversion-focused, interactive React + Next.js + Tailwind CSS redesign for a real business — polished craft without generic SaaS buzzwords or fabricated metrics.'
+      : 'Build a clean, fast, conversion-focused React + Next.js + Tailwind CSS landing page for a real business.';
 
-CRITICAL SYNTAX & COMPILER INSTRUCTIONS:
-- Generate 100% syntactically valid TypeScript/React JSX.
-- NEVER output dangling or stray semicolons inside JSX tags, element attributes, or style objects (e.g. NEVER write style={{ color: 'red'; }} or <Component prop={val;} />).
-- All JavaScript code must be valid and properly enclosed in standard hooks (useState, useEffect, useMemo) or handler functions.
-- Import standard icons from 'lucide-react'.
-- Provide rich interactive elements with React state (cost/quote calculator slider, appointment booking drawer, tabbed capability matrix, customer review badges).
-- Export default single component.${brandGuidance}${customGuidance}`;
-  }
+  return `You are v0 by Vercel. ${realismLevel}
 
-  return `You are v0 by Vercel. Generate a clean, polished, responsive React + Next.js + Tailwind CSS landing page component for a real business.
-
-REALISM RULES (critical):
-- Write specific, realistic copy for this exact business type — real service names, believable prices, local touches. ZERO lorem ipsum, zero "Your text here", zero generic "We are the best" filler.
-- No placeholder images. Use tasteful gradient blocks, initials avatars, and Lucide icons instead.
-- The page must look like a real small-business site a owner would recognize as their own upgraded.${brandGuidance}${customGuidance}
-
-STRUCTURE:
-1. Sticky nav: business name, 3-4 anchor links, phone number button, high-contrast "Book Now" CTA.
-2. Hero: benefit headline mentioning their city, one-line value prop, primary booking CTA, trust chip (rating/reviews).
-3. Services: 3 cards with realistic service names and market-appropriate prices.
-4. Booking section: working multi-step quote/booking form (service -> date/time -> confirm) with React state.
-5. Social proof: 2 short review cards with names, star ratings, and local flavor.
-6. Footer: contact, hours, quick-call button.
-
-CODE RULES:
-- 100% valid TypeScript/React JSX. No stray semicolons in JSX or style objects.
-- Import icons from 'lucide-react'. Export default single component.`;
+NON-NEGOTIABLE RULES:
+- Include 'use client' at the top if using React hooks (useState, useMemo, useEffect).
+- Write specific, believable copy and realistic market pricing for this exact business — zero lorem ipsum, zero placeholder images, and zero invented star/review numbers.
+- Render a custom inline SVG brand monogram, use 'lucide-react' icons, and ensure mobile action controls have >= 44px tap targets (min-h-[44px]).
+- Generate 100% syntactically valid TSX: NEVER emit stray semicolons inside JSX tags, attributes, or style objects (e.g. never style={{ color: 'red'; }}).
+- Export a single default React component.${brandGuidance}${customGuidance}`;
 }
 
-function getV0ModelCandidates(quality: DemoQuality, configured?: string) {
-  if (quality === 'high') {
-    const preferred = configured && configured !== 'v0-mini' ? configured : 'v0-pro';
-    const candidates = [preferred, 'v0-pro', 'v0-max-fast', 'v0-mini'];
-    return [...new Set(candidates.filter(Boolean))];
-  }
-
-  const preferred = configured || 'v0-mini';
-  const candidates = [preferred, 'v0-mini', 'v0-max-fast'];
-  return [...new Set(candidates.filter(Boolean))];
+export function getV0ModelCandidates(quality: DemoQuality, configured?: string): string[] {
+  const trimmed = configured?.trim();
+  const sequence =
+    quality === 'high'
+      ? [trimmed, 'v0-pro', 'v0-max', 'v0-max-fast', 'v0-mini']
+      : [trimmed, 'v0-pro', 'v0-mini', 'v0-max-fast'];
+  return [...new Set(sequence.filter((model): model is string => Boolean(model)))];
 }
 
 function compactV0Prompt(lead: Lead, quality: DemoQuality, settings?: AppSettings): string {
-  const maxChars = quality === 'high' ? 4500 : Number(process.env.V0_MAX_PROMPT_CHARS || 3400);
-  const fullPrompt = buildDemoPrompt(lead, quality, settings);
+  const maxChars =
+    quality === 'high'
+      ? Number(process.env.V0_MAX_PROMPT_CHARS || 4500)
+      : Number(process.env.V0_MAX_PROMPT_CHARS || 3400);
 
-  const cleanWeakness = (lead.weakness || '').replace(/['";]/g, ' ').trim();
-  const cleanCompany = (lead.company_name || '').replace(/['";]/g, ' ').trim();
-  const cleanNiche = (lead.niche || 'local services').replace(/['";]/g, ' ').trim();
-  const brandDirective = settings?.brandName?.trim() ? `\n- Prepared by: ${settings.brandName.trim()}` : '';
-  const customDirective = settings?.customInstructions?.trim()
-    ? `\n- Custom instructions: ${settings.customInstructions.trim()}`
-    : '';
+  const primary = buildDemoPrompt(lead, quality, settings);
+  if (primary.length <= maxChars) return primary;
 
-  const compact = `${fullPrompt}
+  // Drop lower-priority audit signals first instead of truncating mid-sentence.
+  const withoutSignals = buildDemoPrompt({ ...lead, signals: [] }, quality, settings);
+  if (withoutSignals.length <= maxChars) return withoutSignals;
 
-v0 Directive (${quality === 'high' ? 'Ultra High-End Mode' : 'Standard Fast Mode'}):
-- Business: "${cleanCompany}" — a ${cleanNiche} business in ${lead.city || 'their city'}.
-- Conversion gap being fixed: "${cleanWeakness}".
-- Services + prices must be realistic for a ${cleanNiche} business in ${lead.city || 'that market'} (research-typical ranges, no $1 or $99,999 nonsense).${brandDirective}${customDirective}
-- Modern Tailwind CSS styling, zero placeholder text, zero placeholder images.
-- Full interactive self-contained component with Lucide icons.
-- Strict TSX syntax: No stray semicolons in JSX tags or style objects.`;
+  // Compose bounded sections cleanly within maxChars at paragraph boundaries.
+  const sections = withoutSignals.split('\n\n');
+  const kept: string[] = [];
+  let length = 0;
+  for (const section of sections) {
+    const nextLength = length + (kept.length > 0 ? 2 : 0) + section.length;
+    if (nextLength > maxChars) continue;
+    kept.push(section);
+    length = nextLength;
+  }
 
-  return compact.length > maxChars ? `${compact.slice(0, maxChars)}\n\nBuild the full site now.` : compact;
+  return kept.length > 0 ? kept.join('\n\n') : getSyntaxSafePrompt(lead, settings);
 }
 
 function getSyntaxSafePrompt(lead: Lead, settings?: AppSettings): string {
@@ -347,18 +329,21 @@ function getSyntaxSafePrompt(lead: Lead, settings?: AppSettings): string {
   const cleanCity = (lead.city || 'Local Area').replace(/['";]/g, ' ').trim();
   const cleanNiche = (lead.niche || 'Professional Services').replace(/['";]/g, ' ').trim();
   const cleanWeakness = (lead.weakness || 'Missing streamlined mobile booking path').replace(/['";]/g, ' ').trim();
+  const phone = lead.phone?.trim();
+  const ratingText =
+    typeof lead.rating === 'number'
+      ? `${lead.rating}/5 (${lead.reviews_count || 0} reviews)`
+      : 'Not listed';
   const brandLine = settings?.brandName?.trim() ? `\nPrepared by: ${settings.brandName.trim()}.` : '';
-  const customLine = settings?.customInstructions?.trim() ? `\nCustom instructions: ${settings.customInstructions.trim()}` : '';
+  const customLine = settings?.customInstructions?.trim() ? `\nStudio instructions: ${settings.customInstructions.trim()}` : '';
 
   return `Build a clean, high-converting React + Tailwind CSS landing page for "${cleanCompany}" in ${cleanCity}.
 Niche: ${cleanNiche}.
-Phone: ${lead.phone || 'Available online'}. Address: ${lead.address || cleanCity}. Rating: ${typeof lead.rating === 'number' ? `${lead.rating}/5 (${lead.reviews_count || 0} reviews)` : 'Not listed'}.
+Phone: ${phone || 'Online booking'} | Address: ${lead.address || cleanCity} | Rating: ${ratingText}.
 Conversion gap to solve: "${cleanWeakness}".${brandLine}${customLine}
 
-RULES:
-- Clean, 100% valid TypeScript/React JSX syntax.
-- Zero stray semicolons inside JSX tags or inline style objects.
-- Include sticky navigation bar with phone CTA, hero with value proposition, 3 service cards with pricing, 1-click booking scheduler widget, 2 customer review cards, and mobile footer.
-- Use Lucide icons from 'lucide-react'.
-- Export default single component.`;
+REQUIREMENTS:
+- Include 'use client' if using React hooks, custom inline SVG monogram, and 'lucide-react' icons (zero external placeholder images).
+- Sticky header with click-to-call${phone ? ` (tel:${phone.replace(/[^\d+]/g, '')})` : ''} and booking CTA, benefit-led hero, Before vs After fix block, 3 realistic service cards with pricing, interactive booking/quote calculator widget, local testimonials + FAQ accordion, and sticky mobile action bar (min-h-[44px]).
+- 100% valid TSX with zero stray semicolons inside JSX tags or inline style objects; export default single component.`;
 }

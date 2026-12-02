@@ -66,7 +66,7 @@ export async function POST(req: Request) {
 
         send({ type: 'status', phase: 'keywords', message: 'Analyzing your request…' });
         const parsed = await parseCampaignRequest(request, settings, limitOverride, learnedGuidance.summary);
-        const input = normalizeParsed(parsed);
+        const input = normalizeParsed(parsed, settings);
 
         send({
           type: 'status',
