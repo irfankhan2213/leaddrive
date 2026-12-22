@@ -202,6 +202,7 @@ export interface AppSettings {
   bigqueryDataset?: string;
   v0ApiKey: string;
   v0Model: string;
+  v0UseChatGptPlan?: boolean;
   demoProvider?: DemoProvider;
   defaultDemoQuality?: DemoQuality;
   maxAutoDemosPerCampaign?: number;

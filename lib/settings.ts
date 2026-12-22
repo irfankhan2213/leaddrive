@@ -14,6 +14,7 @@ export const defaultSettings: AppSettings = {
   bigqueryDataset: 'leaddrive_analytics',
   v0ApiKey: '',
   v0Model: 'v0-pro',
+  v0UseChatGptPlan: true,
   demoProvider: 'v0',
   defaultDemoQuality: 'high',
   maxAutoDemosPerCampaign: 3,

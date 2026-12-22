@@ -68,11 +68,11 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
   ];
 
   const v0Models = [
-    { value: 'v0-pro', label: 'v0 Pro — GPT Sol (Recommended · Codex Plan)' },
-    { value: 'openai/gpt-6.2-sol', label: 'GPT-6.2 Sol (Direct OpenAI/Codex Gateway)' },
-    { value: 'v0-max', label: 'v0 Max — GPT Astra (Flagship Complex Sites)' },
-    { value: 'v0-max-fast', label: 'v0 Max Fast (Low-Latency Builds)' },
-    { value: 'v0-mini', label: 'v0 Mini — GPT Luna (Fast Lightweight)' },
+    { value: 'v0-pro', label: 'v0 Pro — GPT-6.1 Sol (Recommended · ChatGPT/Codex Plan)' },
+    { value: 'v0-max', label: 'v0 Max — GPT-6 Astra (Flagship · ChatGPT Plan)' },
+    { value: 'v0-mini', label: 'v0 Mini — GPT-6 Luna (Fast · ChatGPT Plan)' },
+    { value: 'openai/gpt-6.2-sol', label: 'openai/gpt-6.2-sol (OpenAI Gateway)' },
+    { value: 'v0-max-fast', label: 'v0 Max Fast (v0 Credits Only — Not ChatGPT Plan)' },
     { value: 'custom', label: 'Custom v0 / Gateway Model ID (Enter Below)' }
   ];
 
@@ -241,6 +241,23 @@ export function SettingsView({ settings, onSave }: SettingsViewProps) {
                   })
                 }
                 className="field text-xs font-semibold"
+              />
+            </div>
+
+            <div className="md:col-span-2 p-3.5 rounded-xl bg-blue-50/60 border border-blue-200/70 flex items-center justify-between gap-4">
+              <div>
+                <div className="text-xs font-extrabold text-gray-900">
+                  Route v0 Builds Through Connected ChatGPT / Codex Plan
+                </div>
+                <div className="text-[11px] text-gray-600 mt-0.5">
+                  Prioritizes ChatGPT-plan-eligible standard models (<span className="font-mono">v0-pro</span>, <span className="font-mono">v0-max</span>, <span className="font-mono">v0-mini</span>), skips <span className="font-mono">v0-max-fast</span>, and disables image generation. Requires &ldquo;Use ChatGPT plan&rdquo; enabled on v0.app plus a small v0 credit balance for platform fees.
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={form.v0UseChatGptPlan !== false}
+                onChange={(e) => setForm({ ...form, v0UseChatGptPlan: e.target.checked })}
+                className="w-4 h-4 text-blue-600 rounded border-gray-300 focus:ring-blue-500 cursor-pointer flex-shrink-0"
               />
             </div>
           </div>

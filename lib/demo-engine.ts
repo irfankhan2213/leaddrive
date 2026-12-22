@@ -13,11 +13,18 @@ export async function createDemoForLead(
   options: DemoEngineOptions
 ): Promise<V0DemoResult> {
   const quality = options.quality || lead.demo_quality || options.settings?.defaultDemoQuality || 'high';
+  const useChatGptPlan =
+    options.settings?.v0UseChatGptPlan ?? process.env.V0_USE_CHATGPT_PLAN !== 'false';
+  const configuredModel = options.settings?.v0Model || process.env.V0_MODEL;
+  const resolvedModel =
+    useChatGptPlan && configuredModel === 'v0-max-fast'
+      ? 'v0-pro'
+      : configuredModel || (quality === 'high' ? 'v0-pro' : 'v0-mini');
 
   return createV0Demo(
     { ...lead, demo_provider: 'v0', demo_quality: quality },
     options.settings?.v0ApiKey || process.env.V0_API_KEY,
-    options.settings?.v0Model || process.env.V0_MODEL || (quality === 'high' ? 'v0-pro' : 'v0-mini'),
+    resolvedModel,
     quality,
     options.settings
   );

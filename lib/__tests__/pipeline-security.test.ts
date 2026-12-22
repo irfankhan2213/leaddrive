@@ -422,25 +422,41 @@ test('dedupeProspects removes duplicates and prioritizes leads with contact info
 });
 
 test('getV0ModelCandidates prioritizes configured Sol/Pro model and deduplicates fallbacks', () => {
+  // ChatGPT / Codex plan mode (default true) stays on plan-eligible standard models (excludes v0-max-fast)
   assert.deepEqual(getV0ModelCandidates('high', 'openai/gpt-6.2-sol'), [
     'openai/gpt-6.2-sol',
     'v0-pro',
     'v0-max',
-    'v0-max-fast',
     'v0-mini'
   ]);
   assert.deepEqual(getV0ModelCandidates('high', 'v0-pro'), [
     'v0-pro',
     'v0-max',
-    'v0-max-fast',
+    'v0-mini'
+  ]);
+  assert.deepEqual(getV0ModelCandidates('high', 'v0-max-fast', true), [
+    'v0-pro',
+    'v0-max',
     'v0-mini'
   ]);
   assert.deepEqual(getV0ModelCandidates('low', 'v0-mini'), [
     'v0-mini',
+    'v0-pro'
+  ]);
+  assert.deepEqual(getV0ModelCandidates('low'), ['v0-pro', 'v0-mini']);
+
+  // Standard v0-credit mode allows v0-max-fast fallback
+  assert.deepEqual(getV0ModelCandidates('high', 'v0-pro', false), [
     'v0-pro',
+    'v0-max',
+    'v0-max-fast',
+    'v0-mini'
+  ]);
+  assert.deepEqual(getV0ModelCandidates('low', undefined, false), [
+    'v0-pro',
+    'v0-mini',
     'v0-max-fast'
   ]);
-  assert.deepEqual(getV0ModelCandidates('low'), ['v0-pro', 'v0-mini', 'v0-max-fast']);
 });
 
 test('buildDemoPrompt produces non-duplicated business-tailored prompts without generic clichés', () => {

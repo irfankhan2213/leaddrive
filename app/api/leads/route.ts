@@ -62,6 +62,13 @@ export async function DELETE(req: Request) {
     // All queries run through the user-scoped client: RLS restricts deletes
     // to rows the caller owns.
     if (leadIds.length > 0) {
+      const { data: matched } = await auth.supabase
+        .from('leads')
+        .select('campaign_id')
+        .in('id', leadIds);
+      const affectedCampaignIds = Array.from(
+        new Set((matched || []).map((l) => l.campaign_id).filter((cid): cid is string => Boolean(cid)))
+      );
       await auth.supabase.from('outreach_events').delete().in('lead_id', leadIds);
       const { data: deletedRows, error } = await auth.supabase
         .from('leads')
@@ -70,6 +77,11 @@ export async function DELETE(req: Request) {
         .select('id');
       if (error) return NextResponse.json({ error: error.message }, { status: 500 });
       deletedIds = (deletedRows || []).map((row) => row.id);
+      if (!campaignId) {
+        for (const cid of affectedCampaignIds) {
+          await refreshCampaignCounters(auth.supabase, cid);
+        }
+      }
     } else if (status && campaignId) {
       const { data: matched, error: matchErr } = await auth.supabase
         .from('leads')

@@ -58,6 +58,33 @@ import { SettingsView } from '@/components/settings-view';
 import { HelpView } from '@/components/help-view';
 import { LeadIntelligencePanel } from '@/components/lead-intelligence-panel';
 
+const ALL_CAMPAIGNS_ID = '__all__';
+
+function hasLiveDemoUrl(lead?: Lead | null): boolean {
+  return Boolean(lead?.demo_url && /^https?:\/\//i.test(lead.demo_url));
+}
+
+function buildAllCampaignsSummary(campaigns: Campaign[], leads: Lead[]): Campaign {
+  return {
+    id: ALL_CAMPAIGNS_ID,
+    name: `All Campaigns (${campaigns.length})`,
+    audience: 'All saved campaigns',
+    locations: '',
+    source: campaigns[0]?.source || 'google_maps',
+    demo_type: 'website',
+    channel: 'email',
+    status: 'complete',
+    total_prospects: leads.length,
+    qualified: leads.filter((l) => l.fit_score >= 70).length,
+    demos_generated: leads.filter((l) => hasLiveDemoUrl(l)).length,
+    outreach_sent: leads.filter((l) => ['outreach_sent', 'replied', 'converted'].includes(l.status)).length,
+    replies: leads.filter((l) => ['replied', 'converted'].includes(l.status)).length,
+    conversions: leads.filter((l) => l.status === 'converted').length,
+    keywords: [],
+    created_at: campaigns[0]?.created_at || new Date().toISOString()
+  };
+}
+
 function formatProviderLabel(provider?: string) {
   return 'v0';
 }
@@ -94,6 +121,7 @@ export default function Home() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedLeadIds, setSelectedLeadIds] = useState<Set<string>>(new Set());
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
+  const [demoFilter, setDemoFilter] = useState<'all' | 'ready' | 'pending'>('all');
   const [outreachChannel, setOutreachChannel] = useState<OutreachChannel>('email');
   const [outreachNotice, setOutreachNotice] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -130,16 +158,16 @@ export default function Home() {
       try {
         const res = await fetch('/api/campaigns');
         const data = (await res.json()) as { campaigns?: Campaign[]; leads?: Lead[] };
-        if (data.campaigns && data.campaigns.length > 0) {
-          setAllCampaigns(data.campaigns);
-          const fetchedLeads = data.leads || [];
+        const fetchedCampaigns = data.campaigns || [];
+        const fetchedLeads = data.leads || [];
+        if (fetchedCampaigns.length > 0 || fetchedLeads.length > 0) {
+          setAllCampaigns(fetchedCampaigns);
           setAllLeads(fetchedLeads);
-          const firstCampaign = data.campaigns[0];
-          const firstLeads = fetchedLeads.filter((l) => l.campaign_id === firstCampaign.id);
-          setCampaign(firstCampaign);
-          setLeads(firstLeads);
-          setSelectedId(firstLeads[0]?.id);
-          setSelectedDemoLeadId(firstLeads[0]?.id);
+          setCampaign(buildAllCampaignsSummary(fetchedCampaigns, fetchedLeads));
+          setLeads(fetchedLeads);
+          setSelectedId(fetchedLeads[0]?.id);
+          const firstReadyDemo = fetchedLeads.find((l) => hasLiveDemoUrl(l));
+          setSelectedDemoLeadId(firstReadyDemo?.id || fetchedLeads[0]?.id);
         }
       } catch {
         // Keep the dashboard empty until real campaign data exists.
@@ -149,6 +177,14 @@ export default function Home() {
   }, []);
 
   function handleSelectCampaign(campaignId: string) {
+    if (campaignId === ALL_CAMPAIGNS_ID) {
+      setCampaign(buildAllCampaignsSummary(allCampaigns, allLeads));
+      setLeads(allLeads);
+      setSelectedLeadIds(new Set());
+      setSelectedId(allLeads[0]?.id);
+      setSelectedDemoLeadId(allLeads.find((l) => hasLiveDemoUrl(l))?.id || allLeads[0]?.id);
+      return;
+    }
     const target = allCampaigns.find((c) => c.id === campaignId);
     if (!target) return;
     const nextLeads = allLeads.filter((l) => l.campaign_id === target.id);
@@ -156,7 +192,7 @@ export default function Home() {
     setLeads(nextLeads);
     setSelectedLeadIds(new Set());
     setSelectedId(nextLeads[0]?.id);
-    setSelectedDemoLeadId(nextLeads[0]?.id);
+    setSelectedDemoLeadId(nextLeads.find((l) => hasLiveDemoUrl(l))?.id || nextLeads[0]?.id);
   }
 
   async function handleSaveSettings(updated: Partial<AppSettings>) {
@@ -212,6 +248,29 @@ export default function Home() {
         (l.matched_keyword && l.matched_keyword.toLowerCase().includes(q))
     );
   }, [leads, searchQuery]);
+
+  const demoTabLeads = useMemo(() => {
+    const sorted = [...filteredLeads].sort((a, b) => {
+      const aReady = hasLiveDemoUrl(a) ? 1 : 0;
+      const bReady = hasLiveDemoUrl(b) ? 1 : 0;
+      return bReady - aReady;
+    });
+    if (demoFilter === 'ready') return sorted.filter((l) => hasLiveDemoUrl(l));
+    if (demoFilter === 'pending') return sorted.filter((l) => !hasLiveDemoUrl(l));
+    return sorted;
+  }, [filteredLeads, demoFilter]);
+
+  const activeCampaignStats = useMemo(() => {
+    const map = new Map<string, { leads: number; demos: number }>();
+    for (const l of allLeads) {
+      if (!l.campaign_id) continue;
+      const entry = map.get(l.campaign_id) || { leads: 0, demos: 0 };
+      entry.leads += 1;
+      if (hasLiveDemoUrl(l)) entry.demos += 1;
+      map.set(l.campaign_id, entry);
+    }
+    return map;
+  }, [allLeads]);
 
   // Computed metrics from real leads & campaign state
   const computedMetrics = useMemo(() => {
@@ -822,7 +881,10 @@ export default function Home() {
       await fetch('/api/leads', {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ leadIds: idsToDelete, campaignId: campaign.id })
+        body: JSON.stringify({
+          leadIds: idsToDelete,
+          campaignId: campaign.id !== ALL_CAMPAIGNS_ID ? campaign.id : undefined
+        })
       });
       setNotice({ type: 'success', text: `Successfully deleted ${idsToDelete.length} lead(s).` });
     } catch {
@@ -851,7 +913,10 @@ export default function Home() {
       await fetch('/api/leads', {
         method: 'DELETE',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ leadIds: ids, campaignId: campaign.id })
+        body: JSON.stringify({
+          leadIds: ids,
+          campaignId: campaign.id !== ALL_CAMPAIGNS_ID ? campaign.id : undefined
+        })
       });
       setNotice({ type: 'success', text: `Removed ${skippedLeads.length} skipped lead(s).` });
     } catch {
@@ -959,55 +1024,69 @@ export default function Home() {
           </div>
         )}
 
+        {/* Global Campaign Selector Bar (available across Overview, Prospecting, Demo Lab, and Pipeline) */}
+        {activeTab !== 'settings' && activeTab !== 'help' && (
+          <div className="mb-5 panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 border border-blue-100 flex items-center justify-center flex-shrink-0">
+                <FolderKanban className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[10px] font-extrabold uppercase tracking-wider text-gray-400">
+                  Active Workspace View
+                </div>
+                <div className="text-sm font-extrabold text-gray-900 truncate">
+                  {campaign.id === ALL_CAMPAIGNS_ID
+                    ? `All Campaigns (${allLeads.length} leads · ${allLeads.filter((l) => hasLiveDemoUrl(l)).length} live demos)`
+                    : campaign.name}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              <label htmlFor="campaign-selector" className="text-xs font-bold text-gray-500 whitespace-nowrap">
+                Filter Campaign:
+              </label>
+              {allCampaigns.length > 0 || allLeads.length > 0 ? (
+                <select
+                  id="campaign-selector"
+                  value={campaign.id}
+                  onChange={(e) => handleSelectCampaign(e.target.value)}
+                  className="field text-xs font-semibold py-2 min-w-[240px] max-w-[380px]"
+                >
+                  <option value={ALL_CAMPAIGNS_ID}>
+                    All Campaigns &amp; Past Demos ({allLeads.length} leads · {allLeads.filter((l) => hasLiveDemoUrl(l)).length} demos)
+                  </option>
+                  {allCampaigns.map((c) => {
+                    const stats = activeCampaignStats.get(c.id);
+                    const leadCount = stats?.leads ?? c.total_prospects;
+                    const demoCount = stats?.demos ?? c.demos_generated;
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({leadCount} leads · {demoCount} demos)
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <select
+                  id="campaign-selector"
+                  value={campaign.id}
+                  disabled
+                  className="field text-xs font-semibold py-2 min-w-[220px] opacity-70"
+                >
+                  <option value={campaign.id}>{campaign.name} (Empty)</option>
+                </select>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Dynamic Tab Contents */}
 
         {/* 1. COMMAND CENTER (DASHBOARD) TAB */}
         {activeTab === 'dashboard' && (
           <div className="space-y-6">
-            {/* Campaign Selector Bar */}
-            <div className="panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 border border-blue-100 flex items-center justify-center flex-shrink-0">
-                  <FolderKanban className="w-4 h-4" />
-                </div>
-                <div className="min-w-0">
-                  <div className="text-[10px] font-extrabold uppercase tracking-wider text-gray-400">
-                    Active Campaign
-                  </div>
-                  <div className="text-sm font-extrabold text-gray-900 truncate">{campaign.name}</div>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2.5">
-                <label htmlFor="campaign-selector" className="text-xs font-bold text-gray-500 whitespace-nowrap">
-                  Switch Campaign:
-                </label>
-                {allCampaigns.length > 0 ? (
-                  <select
-                    id="campaign-selector"
-                    value={campaign.id}
-                    onChange={(e) => handleSelectCampaign(e.target.value)}
-                    className="field text-xs font-semibold py-2 min-w-[220px] max-w-[340px]"
-                  >
-                    {allCampaigns.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.total_prospects} leads)
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <select
-                    id="campaign-selector"
-                    value={campaign.id}
-                    disabled
-                    className="field text-xs font-semibold py-2 min-w-[220px] opacity-70"
-                  >
-                    <option value={campaign.id}>{campaign.name} (Sample)</option>
-                  </select>
-                )}
-              </div>
-            </div>
-
             {/* KPI Cards Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
               <MetricCard
@@ -1644,6 +1723,24 @@ export default function Home() {
               </div>
 
               <div className="flex items-center gap-3 flex-wrap">
+                <div className="inline-flex items-center rounded-xl bg-gray-100 p-1 border border-gray-200/70">
+                  {([
+                    ['all', `All (${filteredLeads.length})`],
+                    ['ready', `Live Ready (${filteredLeads.filter((l) => hasLiveDemoUrl(l)).length})`],
+                    ['pending', `Pending (${filteredLeads.filter((l) => !hasLiveDemoUrl(l)).length})`]
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setDemoFilter(key)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all ${
+                        demoFilter === key ? 'bg-white text-gray-900 shadow-xs' : 'text-gray-500 hover:text-gray-800'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
                 <button
                   onClick={() => handleAutoGenerateAllDemos()}
                   disabled={batchDemoLoading}
@@ -1658,7 +1755,12 @@ export default function Home() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
               {/* Active Demos List */}
               <div className="lg:col-span-4 space-y-3 max-h-[750px] overflow-y-auto pr-1 scrollbar-thin">
-                {leads.map((lead) => {
+                {demoTabLeads.length === 0 && (
+                  <div className="p-8 text-center rounded-2xl border border-dashed border-gray-200 text-xs font-semibold text-gray-400">
+                    No demos match this filter.
+                  </div>
+                )}
+                {demoTabLeads.map((lead) => {
                   const isSelected = lead.id === selectedDemoLead?.id;
                   const isReady = Boolean(lead.demo_url && lead.demo_url.startsWith('http'));
                   const isGenerating = demoGeneratingId === lead.id;

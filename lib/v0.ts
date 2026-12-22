@@ -111,7 +111,13 @@ export async function createV0Demo(
   }
 
   const quality: DemoQuality = qualityOverride || lead.demo_quality || 'low';
-  const modelIds = getV0ModelCandidates(quality, customV0Model || process.env.V0_MODEL);
+  const useChatGptPlan =
+    settings?.v0UseChatGptPlan ?? process.env.V0_USE_CHATGPT_PLAN !== 'false';
+  const modelIds = getV0ModelCandidates(
+    quality,
+    customV0Model || process.env.V0_MODEL,
+    useChatGptPlan
+  );
   const primaryPrompt = compactV0Prompt(lead, quality, settings);
   const deadline = Date.now() + TOTAL_V0_BUDGET_MS;
 
@@ -207,7 +213,7 @@ export async function createV0Demo(
             chatPrivacy: 'unlisted',
             responseMode: 'sync',
             modelConfiguration: {
-              modelId: 'v0-mini',
+              modelId: useChatGptPlan ? 'v0-pro' : 'v0-mini',
               imageGenerations: false,
               thinking: false
             }
@@ -288,12 +294,23 @@ NON-NEGOTIABLE RULES:
 - Export a single default React component.${brandGuidance}${customGuidance}`;
 }
 
-export function getV0ModelCandidates(quality: DemoQuality, configured?: string): string[] {
+export function getV0ModelCandidates(
+  quality: DemoQuality,
+  configured?: string,
+  useChatGptPlan = true
+): string[] {
   const trimmed = configured?.trim();
-  const sequence =
-    quality === 'high'
-      ? [trimmed, 'v0-pro', 'v0-max', 'v0-max-fast', 'v0-mini']
-      : [trimmed, 'v0-pro', 'v0-mini', 'v0-max-fast'];
+  const preferred =
+    useChatGptPlan && trimmed === 'v0-max-fast' ? 'v0-pro' : trimmed;
+
+  const sequence = useChatGptPlan
+    ? quality === 'high'
+      ? [preferred, 'v0-pro', 'v0-max', 'v0-mini']
+      : [preferred, 'v0-pro', 'v0-mini']
+    : quality === 'high'
+    ? [preferred, 'v0-pro', 'v0-max', 'v0-max-fast', 'v0-mini']
+    : [preferred, 'v0-pro', 'v0-mini', 'v0-max-fast'];
+
   return [...new Set(sequence.filter((model): model is string => Boolean(model)))];
 }
 

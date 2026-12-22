@@ -16,20 +16,19 @@ export async function GET() {
     .from('campaigns')
     .select('*')
     .order('created_at', { ascending: false })
-    .limit(20);
+    .limit(100);
   if (campaignError) {
     logError('GET /api/campaigns', campaignError);
     return NextResponse.json({ error: campaignError.message }, { status: 500 });
   }
 
-  const campaignIds = (campaigns || []).map((campaign) => campaign.id);
-  const { data: leads, error: leadsError } = campaignIds.length
-    ? await auth.supabase
-        .from('leads')
-        .select('*')
-        .in('campaign_id', campaignIds)
-        .order('created_at', { ascending: false })
-    : { data: [], error: null };
+  // Fetch all leads owned by the caller (enforced by RLS) so past demos
+  // and leads beyond the newest 20 campaigns remain visible.
+  const { data: leads, error: leadsError } = await auth.supabase
+    .from('leads')
+    .select('*')
+    .order('created_at', { ascending: false })
+    .limit(1000);
   if (leadsError) {
     logError('GET /api/campaigns:leads', leadsError);
     return NextResponse.json({ error: leadsError.message }, { status: 500 });
